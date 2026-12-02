@@ -1,0 +1,53 @@
+name: Build Windows
+
+on:
+  # v1.2.0 のようなタグを push → その番号でビルドし GitHub Releases に公開
+  # (アプリは起動時にここを見て自動アップデートする)
+  push:
+    tags: ['v*']
+  # Actions 画面の「Run workflow」から手動実行 (公開はせず Artifacts に保存)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
+      - name: バージョンと配布元を設定
+        shell: bash
+        run: |
+          # 自動アップデートの確認先 (このリポジトリの Releases)
+          npm pkg set repository.type=git "repository.url=https://github.com/${GITHUB_REPOSITORY}"
+          # タグ v1.2.0 → アプリのバージョン 1.2.0
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            npm pkg set "version=${GITHUB_REF_NAME#v}"
+          fi
+
+      - name: Build exe
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then PUBLISH=always; else PUBLISH=never; fi
+          npx electron-builder --win --x64 --publish "$PUBLISH"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FileShift-windows
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          retention-days: 14

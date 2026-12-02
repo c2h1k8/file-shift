@@ -1,0 +1,48 @@
+{
+  "name": "file-shift",
+  "version": "1.0.0",
+  "description": "キャプチャ (エビデンス) 画像を見ながらリネーム・移動・コピーできる整理ツール",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/fileops.test.js",
+    "dist": "electron-builder --win --x64 --publish never",
+    "dist:zip": "electron-builder --win zip --x64 --publish never"
+  },
+  "build": {
+    "appId": "local.fileshift",
+    "productName": "FileShift",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "portable": {
+      "artifactName": "FileShift-${version}-portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "FileShift-${version}-setup.exe"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "releaseType": "release"
+      }
+    ]
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

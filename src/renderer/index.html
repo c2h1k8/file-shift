@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' file: data:; style-src 'self'; script-src 'self'"
+    />
+    <title>FileShift</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="13" height="10" rx="2" /><path d="M8 19h10a3 3 0 0 0 3-3V9" /><path d="m15 16 3 3-3 3" /></svg>
+        <span>File<b>Shift</b></span>
+      </div>
+
+      <div class="src drop-target" id="srcRow" title="フォルダをドロップしても指定できます">
+        <span class="cap">元フォルダ</span>
+        <button class="pathbox" id="srcPath"></button>
+        <button id="btnSrcOpen" class="icon" title="エクスプローラーで開く">
+          <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+        </button>
+        <button id="btnReload" class="icon" title="再読み込み (F5)">
+          <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20 4v5h-5" /></svg>
+        </button>
+      </div>
+
+      <div class="tools">
+        <div class="seg small" id="viewMode" title="表示切替">
+          <label title="サムネイル表示"><input type="radio" name="view" value="grid" /><span>
+            <svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="4" width="7" height="7" rx="1" /><rect x="4" y="13" width="7" height="7" rx="1" /><rect x="13" y="13" width="7" height="7" rx="1" /></svg></span></label>
+          <label title="一覧表示 (名前を個別に編集)"><input type="radio" name="view" value="list" /><span>
+            <svg viewBox="0 0 24 24"><rect x="4" y="5" width="4" height="4" rx="1" /><rect x="4" y="15" width="4" height="4" rx="1" /><path d="M11 7h9M11 17h9" /></svg></span></label>
+        </div>
+        <div class="sortctl" title="並び順">
+          <div class="seg small" id="sortKey">
+            <label title="更新日時の順"><input type="radio" name="sortKey" value="mtime" /><span>日時</span></label>
+            <label title="ファイル名の順"><input type="radio" name="sortKey" value="name" /><span>名前</span></label>
+            <label title="ドラッグで自由に並べ替え"><input type="radio" name="sortKey" value="manual" /><span>手動</span></label>
+          </div>
+          <button id="sortDir" class="dirbtn" title="昇順 / 降順の切り替え">
+            <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></svg><span></span>
+          </button>
+        </div>
+        <div class="searchbox">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5" /></svg>
+          <input id="filter" type="search" placeholder="検索" spellcheck="false"
+            title="スペース区切り: すべて含む&#10;-語: 除外&#10;a|b: どちらか&#10;*: 任意の文字列&#10;/正規表現/" />
+          <button id="btnFilter" class="fbtn" title="条件で絞り込み">
+            <svg viewBox="0 0 24 24"><path d="M4 5h16l-6 8v5l-4 2v-7z" /></svg><span id="filterCount" hidden></span>
+          </button>
+        </div>
+        <label class="toggle" title="キャプチャを撮るとすぐに選択状態にする"><input type="checkbox" id="autoSelectNew" /><span>新着を自動選択</span></label>
+        <input id="thumbSize" type="range" min="100" max="360" step="10" title="サムネイルの大きさ" />
+      </div>
+    </header>
+
+    <div id="filterBar" hidden>
+      <div class="chips" data-key="period">
+        <span class="cap">期間</span>
+        <button data-v="">すべて</button><button data-v="10m">10分以内</button><button data-v="1h">1時間以内</button><button data-v="today">今日</button><button data-v="older">昨日以前</button>
+      </div>
+      <div class="chips" data-key="state">
+        <span class="cap">状態</span>
+        <button data-v="">すべて</button><button data-v="active">対象</button><button data-v="held">除外</button><button data-v="custom">個別名あり</button><button data-v="selected">選択中</button>
+      </div>
+      <div class="chips" data-key="type">
+        <span class="cap">形式</span>
+        <button data-v="">すべて</button><button data-v="png">PNG</button><button data-v="jpg">JPG</button><button data-v="other">その他</button>
+      </div>
+      <button id="filterClear" class="link">条件をクリア</button>
+    </div>
+
+    <main>
+      <section id="content">
+        <div id="items" tabindex="0"></div>
+        <div id="empty" hidden>
+          <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-8 8" /></svg>
+          <p class="big">画像がありません</p>
+          <p>「元フォルダ」でキャプチャの保存先を選ぶか、フォルダをウィンドウへドロップしてください。</p>
+        </div>
+      </section>
+
+      <aside id="side">
+        <div id="preview">
+          <div id="previewBox">
+            <img id="previewImg" alt="" draggable="true" title="ドラッグで Excel / Word などへ・ダブルクリックで拡大" />
+            <div id="previewEmpty">画像を選択</div>
+          </div>
+          <div class="preview-meta">
+            <div id="previewInfo"></div>
+            <div class="mini-actions">
+              <button id="btnClip" class="icon" title="画像をクリップボードへコピー (Ctrl+C)">
+                <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg>
+              </button>
+              <button id="btnZoom" class="icon" title="拡大表示 (Space)">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5M11 8v6M8 11h6" /></svg>
+              </button>
+              <button id="btnShow" class="icon" title="フォルダで表示">
+                <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="side-body">
+        <section class="step">
+          <h3><i>01</i> ファイル名</h3>
+          <input id="pattern" list="patternHistory" spellcheck="false" autocomplete="off" />
+          <datalist id="patternHistory"></datalist>
+          <div class="tokens">
+            <button data-token="{n}" title="{n} 番号">番号</button>
+            <button data-token="{s}" title="{s} 枝番を入れる位置 (省略すると末尾)">枝番位置</button>
+            <button data-token="{name}" title="{name} 元のファイル名">元の名前</button>
+            <button data-token="{date}" title="{date} 撮影日 YYYYMMDD">撮影日</button>
+            <button data-token="{time}" title="{time} 撮影時刻 HHmmss">時刻</button>
+            <button data-token="{today}" title="{today} 今日の日付 YYYYMMDD">今日</button>
+          </div>
+          <div class="counters">
+            <div class="counter" id="counterN">
+              <span class="tag">番号</span>
+              <label>開始<input id="start" class="num" type="text" inputmode="numeric" autocomplete="off" /></label>
+              <button id="btnAutoStart" class="autobtn" tabindex="-1"></button>
+              <label>桁<input id="digits" class="num" type="text" inputmode="numeric" autocomplete="off" /></label>
+            </div>
+            <div class="counter" id="counterS">
+              <span class="tag" title="B キー、または画像の「枝番」ボタンで、直前の画像の番号の枝番 (_01, _02…) にします">枝番</span>
+              <div class="seg small mini" id="subSepSeg" title="番号と枝番の間の文字">
+                <label><input type="radio" name="subSep" value="_" /><span>_</span></label>
+                <label><input type="radio" name="subSep" value="-" /><span>-</span></label>
+                <label><input type="radio" name="subSep" value="." /><span>.</span></label>
+                <label><input type="radio" name="subSep" value="" /><span>なし</span></label>
+              </div>
+              <label>桁<input id="subDigits" class="num" type="text" inputmode="numeric" autocomplete="off" /></label>
+              <span id="subExample" title="名前に「枝番位置」を置くと、その場所に枝番が入ります"></span>
+            </div>
+          </div>
+          <div id="nextName" title="次に付く名前"></div>
+        </section>
+
+        <section class="step">
+          <h3><i>02</i> 保存先</h3>
+          <div class="seg" id="mode">
+            <label><input type="radio" name="mode" value="move" /><span>移動</span></label>
+            <label><input type="radio" name="mode" value="copy" /><span>コピー</span></label>
+            <label><input type="radio" name="mode" value="rename" /><span>名前変更のみ</span></label>
+          </div>
+          <div id="destRow" class="drop-target">
+            <button class="pathbox" id="destPath"></button>
+            <button id="btnSwap" class="icon" title="元フォルダと保存先を入れ替え (移動した後に直したいとき)">
+              <svg viewBox="0 0 24 24"><path d="M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7" /></svg>
+            </button>
+            <button id="btnDestOpen" class="icon" title="エクスプローラーで開く">
+              <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+            </button>
+            <select id="recentDest" title="最近の保存先"></select>
+          </div>
+          <div class="conflict-row">
+            <span class="cap" title="保存先に同じ名前のファイルがあるとき。画像ごとの「同名」ボタン (O キー) で個別にも変えられます">同名ファイル</span>
+            <div class="seg small" id="conflictSeg">
+              <label title="実行しない (名前を直す)"><input type="radio" name="conflict" value="stop" /><span>止める</span></label>
+              <label title="既存のファイルを置き換え (Ctrl+Z で復元)"><input type="radio" name="conflict" value="overwrite" /><span>上書き</span></label>
+              <label title="既存のファイルは残し、空いている枝番 (_01, _02…) で保存"><input type="radio" name="conflict" value="free" /><span>空き番号</span></label>
+            </div>
+          </div>
+        </section>
+
+
+        </div>
+
+        <div class="dock">
+          <div class="target-row">
+            <span id="selCount" class="cap"></span>
+            <button id="btnAll" title="除外以外をすべてチェック (Ctrl+A)">全選択</button>
+            <button id="btnNone" title="チェックをすべて外す (Esc)">全解除</button>
+          </div>
+          <div class="summary"><span id="planMsg"></span><button id="btnReview" class="link" title="一覧表示で新しい名前を確認・個別に編集 (Ctrl+2)">一覧で確認 ›</button></div>
+          <button id="btnExec" class="primary"></button>
+          <div class="dock-actions">
+            <button id="btnHold" title="処理の対象から外す / 戻す (H)">除外</button>
+            <button id="btnDup" title="複製 (Ctrl+D)">複製</button>
+            <button id="btnTrash" class="danger" title="ごみ箱へ (Delete)">削除</button>
+            <button id="btnUndo" title="元に戻す (Ctrl+Z)">元に戻す</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <footer>
+      <span id="status"></span>
+      <span id="update" hidden></span>
+      <span id="counts"></span>
+      <button id="btnHelp" class="link">ショートカット</button>
+    </footer>
+
+    <div id="viewer" hidden>
+      <img id="viewerImg" alt="" />
+      <div id="viewerBar"></div>
+    </div>
+
+    <div id="help" hidden>
+      <div class="sheet">
+        <h3>ショートカット</h3>
+        <div class="kgrid">
+          <section>
+            <h4>移動・表示</h4>
+            <table>
+              <tr><td>← → ↑ ↓</td><td>カーソル移動 (チェックは変わらない)</td></tr>
+              <tr><td>Home / End</td><td>先頭 / 末尾へ</td></tr>
+              <tr><td>Space</td><td>拡大表示 (← → で前後、Esc で閉じる)</td></tr>
+              <tr><td>Ctrl+1 / Ctrl+2</td><td>サムネイル / 一覧表示</td></tr>
+              <tr><td>F5</td><td>再読み込み</td></tr>
+            </table>
+          </section>
+          <section>
+            <h4>チェック (処理する画像)</h4>
+            <table>
+              <tr><td>Enter</td><td>カーソルの画像のチェック切り替え</td></tr>
+              <tr><td>Shift+矢印</td><td>範囲をチェック</td></tr>
+              <tr><td>Ctrl+A / Esc</td><td>全選択 / 全解除</td></tr>
+              <tr><td>H</td><td>除外 (全選択でもチェックされない)</td></tr>
+              <tr><td>クリック</td><td>カーソル移動 (Ctrl: チェック切替 / Shift: 範囲)</td></tr>
+            </table>
+          </section>
+          <section>
+            <h4>名前・番号 (カーソルの画像)</h4>
+            <table>
+              <tr><td>F2</td><td>新しい名前を編集 (一覧表示へ)</td></tr>
+              <tr><td>N</td><td>番号を指定</td></tr>
+              <tr><td>B / Shift+B</td><td>枝番の切り替え / 枝番の数値を指定</td></tr>
+              <tr><td>O</td><td>同名ファイルがあるときの扱い (止める・上書き・空き番号)</td></tr>
+              <tr><td>Shift+F2</td><td>ファイル名パターンを編集</td></tr>
+              <tr><td>入力中</td><td>Enter 確定 / Esc 戻る / ↑↓ 上下の行</td></tr>
+            </table>
+          </section>
+          <section>
+            <h4>実行・編集</h4>
+            <table>
+              <tr><td>Ctrl+Enter</td><td>実行 (チェックした画像)</td></tr>
+              <tr><td>Ctrl+Z</td><td>元に戻す</td></tr>
+              <tr><td>Ctrl+矢印</td><td>カーソルの画像を並べ替え</td></tr>
+              <tr><td>Ctrl+D / Delete</td><td>複製 / ごみ箱へ (カーソルの画像)</td></tr>
+              <tr><td>Ctrl+C</td><td>画像をクリップボードへ</td></tr>
+            </table>
+          </section>
+        </div>
+        <p>検索欄: <code>エラー 画面</code> 両方含む · <code>-copy</code> 除外 · <code>a|b</code> どちらか · <code>*</code> 任意 · <code>/正規表現/</code></p>
+        <div class="about"><span id="appVersion"></span><button id="btnCheckUpdate" class="link">更新を確認</button></div>
+        <button id="btnHelpClose" class="primary">閉じる</button>
+      </div>
+    </div>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>
