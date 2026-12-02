@@ -1,53 +1,112 @@
 name: Build Windows
 
+# PR: テストのみ / main へのマージ: テスト → バージョンを上げて GitHub Releases に公開
+# (アプリは起動時に Releases を見て自動アップデートする)
+#
+# バージョンの上げ方 (マージした PR のラベル):
+#   なし           → パッチ +1  (1.0.3 → 1.0.4)
+#   release:minor → マイナー +1 (1.0.3 → 1.1.0)
+#   release:major → メジャー +1 (1.0.3 → 2.0.0)
+#   release:skip  → リリースしない
 on:
-  # v1.2.0 のようなタグを push → その番号でビルドし GitHub Releases に公開
-  # (アプリは起動時にここを見て自動アップデートする)
   push:
-    tags: ['v*']
-  # Actions 画面の「Run workflow」から手動実行 (公開はせず Artifacts に保存)
+    branches: [main]
+    paths-ignore: ['**.md', '.gitignore', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**.md', '.gitignore', 'LICENSE']
   workflow_dispatch:
 
-permissions:
-  contents: write
+# 同じブランチで新しい実行が始まったら古い実行は取り消す (リリースは途中で止めない)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # テスト/ビルドに Electron 本体は不要 (electron-builder が Windows 用を別に取得する)
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  npm_config_audit: 'false'
+  npm_config_fund: 'false'
 
 jobs:
-  build:
-    runs-on: windows-latest
+  test:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-
-      - run: npm ci
-
+      - name: node_modules キャッシュ
+        id: nm
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --prefer-offline
       - run: npm test
 
-      - name: バージョンと配布元を設定
-        shell: bash
-        run: |
-          # 自動アップデートの確認先 (このリポジトリの Releases)
-          npm pkg set repository.type=git "repository.url=https://github.com/${GITHUB_REPOSITORY}"
-          # タグ v1.2.0 → アプリのバージョン 1.2.0
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            npm pkg set "version=${GITHUB_REF_NAME#v}"
-          fi
+  release:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 前回のバージョンタグを読むため
 
-      - name: Build exe
+      - name: 次のバージョンを決める
+        id: ver
         shell: bash
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then PUBLISH=always; else PUBLISH=never; fi
-          npx electron-builder --win --x64 --publish "$PUBLISH"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].labels[].name' 2>/dev/null || true)
+          if grep -qx 'release:skip' <<<"$labels"; then echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          last=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$last" ]; then
+            next=$(node -p "require('./package.json').version")   # 最初のリリース
+          else
+            IFS=. read -r major minor patch <<<"${last#v}"
+            if grep -qx 'release:major' <<<"$labels"; then next="$((major+1)).0.0"
+            elif grep -qx 'release:minor' <<<"$labels"; then next="$major.$((minor+1)).0"
+            else next="$major.$minor.$((patch+1))"; fi
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          echo "### リリース v$next" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - if: steps.ver.outputs.skip != 'true'
+        uses: actions/setup-node@v4
         with:
-          name: FileShift-windows
+          node-version: 22
+
+      # node_modules / Electron / ビルドツール (NSIS など) をキャッシュして 2 回目以降を高速化
+      - if: steps.ver.outputs.skip != 'true'
+        name: node_modules キャッシュ
+        id: nm
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.ver.outputs.skip != 'true'
+        name: Electron / electron-builder キャッシュ
+        uses: actions/cache@v4
+        with:
           path: |
-            dist/*.exe
-            dist/latest.yml
-          retention-days: 14
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: eb-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: eb-${{ runner.os }}-
+      - if: steps.ver.outputs.skip != 'true' && steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --prefer-offline
+
+      - if: steps.ver.outputs.skip != 'true'
+        name: Build & Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm pkg set "version=${{ steps.ver.outputs.version }}" repository.type=git "repository.url=https://github.com/${GITHUB_REPOSITORY}"
+          npx electron-builder --win --x64 --publish always

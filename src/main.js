@@ -1,9 +1,9 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, nativeImage, Menu, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, ClipboardItem, nativeImage, Menu, net, screen } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
-const { pathToFileURL } = require('url');
+const { pathToFileURL, fileURLToPath } = require('url');
 const ops = require('./fileops');
 
 let win = null;
@@ -59,7 +59,12 @@ function saveSettingsSoon() {
 
 // ---------- ウィンドウ ----------
 function createWindow() {
-  const b = settings.windowBounds || { width: 1400, height: 900 };
+  // 前回のウィンドウ位置・サイズ (モニター構成が変わって画面外になる場合は位置を捨てる)
+  let b = settings.windowBounds || { width: 1400, height: 900 };
+  if (b.x !== undefined) {
+    const onScreen = screen.getAllDisplays().some(({ workArea: w }) => b.x < w.x + w.width - 100 && b.x + b.width > w.x + 100 && b.y >= w.y - 10 && b.y < w.y + w.height - 100);
+    if (!onScreen) b = { width: b.width, height: b.height };
+  }
   win = new BrowserWindow({
     ...b,
     minWidth: 900,
@@ -75,6 +80,14 @@ function createWindow() {
     },
   });
   if (settings.windowMaximized) win.maximize();
+  // 移動・リサイズのたびに記憶 (異常終了しても次回は同じ位置・大きさで開く)
+  const remember = () => {
+    if (win.isDestroyed() || win.isMinimized()) return;
+    settings.windowMaximized = win.isMaximized();
+    if (!win.isMaximized() && !win.isFullScreen()) settings.windowBounds = win.getBounds();
+    saveSettingsSoon();
+  };
+  for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, remember);
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.once('did-finish-load', () => checkUpdates(false)); // 起動のたびに最新版を確認
   win.on('close', () => {
@@ -163,7 +176,8 @@ ipcMain.handle('update:open', (_e, url) => {
 
 app.whenReady().then(() => {
   loadSettings();
-  Menu.setApplicationMenu(null); // Alt キーで隠しメニューが出ないように (ショートカットはアプリ側で処理)
+  // Alt キーで隠しメニューが出ないようにメニューは無し (Mac で開発するときだけ入力欄のコピペ用に編集メニュー)
+  Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }]) : null);
   createWindow();
   sweepBackups();
 });
@@ -298,10 +312,101 @@ ipcMain.handle('ops:maxNumber', (_e, dir, pattern) => ops.maxNumber(dir, pattern
 ipcMain.handle('shell:show', (_e, p) => shell.showItemInFolder(p));
 ipcMain.handle('shell:open', (_e, p) => shell.openPath(p));
 
-ipcMain.handle('clip:image', (_e, p) => {
+// Ctrl+V: クリップボードの画像 (Win+Shift+S など) を PNG で保存、またはエクスプローラーでコピーしたファイルを複製
+function stamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+async function uniquePath(dir, stem, ext) {
+  let i = 1;
+  let p = path.join(dir, stem + ext);
+  while (await ops.exists(p)) p = path.join(dir, `${stem}_${++i}${ext}`);
+  return p;
+}
+// クリップボードを読む (Electron 45 の非同期 API): PNG 画像と、エクスプローラー等でコピーしたファイル
+async function readClipboard() {
+  let png = null;
+  const files = [];
+  const toPath = (u) => {
+    try {
+      return fileURLToPath(u.trim());
+    } catch {
+      return null;
+    }
+  };
+  for (const item of await clipboard.read()) {
+    for (const t of item.types) {
+      try {
+        if (!png && t === 'image/png') png = Buffer.from(await (await item.getType(t)).arrayBuffer());
+        else if (t === 'text/uri-list') {
+          const txt = await (await item.getType(t)).text();
+          files.push(...txt.split(/\r?\n/).filter((l) => l.startsWith('file:')).map(toPath));
+        } else if (/format="FileNameW"/.test(t)) {
+          const buf = Buffer.from(await (await item.getType(t)).arrayBuffer());
+          files.push(buf.toString('ucs2').replace(/\0+$/, ''));
+        } else if (/format="public\.file-url"/.test(t)) {
+          files.push(toPath((await (await item.getType(t)).text()).replace(/\0+$/, '')));
+        }
+      } catch {
+        /* 読めない形式は無視 */
+      }
+    }
+  }
+  return { png, files: [...new Set(files.filter(Boolean))] };
+}
+
+// アプリ内で Ctrl+C した画像 (Ctrl+V でそのファイルの複製を作るため)
+let lastCopy = null;
+const imgSig = (img) => {
+  const { width, height } = img.getSize();
+  return `${width}x${height}:${img.toBitmap().length}`;
+};
+const pngImage = (png) => (png ? nativeImage.createFromBuffer(png) : nativeImage.createEmpty());
+ipcMain.handle('clip:paste', async (_e, dir) => {
+  if (!dir) return { ok: false, error: '元フォルダが選ばれていません' };
+  const clip = await readClipboard();
+  const img = pngImage(clip.png);
+  // 1) アプリ内でコピーした画像がまだクリップボードにある → そのファイルを複製 (_copy)
+  const copied = lastCopy ? (await Promise.all(lastCopy.paths.map(async (p) => ((await ops.exists(p)) ? p : null)))).filter(Boolean) : [];
+  if (copied.length && !img.isEmpty() && imgSig(img) === lastCopy.sig) {
+    const r = await ops.duplicateFiles(copied);
+    if (r.done.length) pushUndo({ kind: 'dup', mode: 'copy', done: r.done });
+    return r.ok ? { ok: true, paths: r.done.map((d) => d.dst), kind: 'dup' } : { ok: false, error: r.error };
+  }
+  const done = [];
+  // 2) エクスプローラーでコピーした画像ファイル → 元フォルダへ複製
+  const files = clip.files.filter((f) => ops.IMAGE_EXTS.includes(path.extname(f).toLowerCase()));
+  for (const f of files) {
+    const ext = path.extname(f);
+    const stem = path.basename(f, ext);
+    const dst = await uniquePath(dir, path.dirname(f) === dir ? `${stem}_copy` : stem, ext);
+    await fs.promises.copyFile(f, dst, fs.constants.COPYFILE_EXCL);
+    done.push({ src: f, dst });
+  }
+  let kind = 'file';
+  // 3) 画像データ (Win+Shift+S など) → clip_日時.png
+  if (!done.length) {
+    if (img.isEmpty()) return { ok: false, error: 'クリップボードに画像がありません' };
+    const dst = await uniquePath(dir, `clip_${stamp()}`, '.png');
+    await fs.promises.writeFile(dst, clip.png, { flag: 'wx' });
+    done.push({ src: null, dst });
+    kind = 'image';
+  }
+  pushUndo({ kind: 'dup', mode: 'copy', done }); // Ctrl+Z で取り消し (ごみ箱へ)
+  return { ok: true, paths: done.map((d) => d.dst), kind };
+});
+
+// Ctrl+C: 画像をクリップボードへ (Excel / Word に貼れる。アプリ内で Ctrl+V すると複製)
+ipcMain.handle('clip:image', async (_e, paths) => {
+  paths = [].concat(paths);
+  const p = paths[0];
   const img = nativeImage.createFromPath(p);
   if (img.isEmpty()) return false;
-  clipboard.writeImage(img);
+  const png = img.toPNG();
+  await clipboard.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]);
+  const back = await readClipboard();
+  lastCopy = { paths, sig: imgSig(pngImage(back.png || png)) };
   return true;
 });
 

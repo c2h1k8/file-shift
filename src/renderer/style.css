@@ -149,8 +149,15 @@ input[type='checkbox'] { accent-color: var(--accent); margin: 0; }
 }
 .searchbox:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
 .searchbox > svg { color: var(--text-3); width: 14px; height: 14px; flex-shrink: 0; }
-.searchbox input { border: none; background: transparent; width: 140px; padding: 6px 6px; box-shadow: none !important; }
+.searchbox input { border: none; background: transparent; width: 150px; padding: 6px 6px; box-shadow: none !important; }
 .searchbox input.bad { color: var(--err); }
+.sopt {
+  border: none; background: transparent; padding: 3px 5px; margin: 0 1px; border-radius: 5px;
+  font-family: var(--mono); font-size: 11px; color: var(--text-3); line-height: 1.2;
+}
+.sopt:hover:not(:disabled) { background: var(--line); color: var(--text); }
+.sopt.on { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-line); }
+.sopt[data-opt='searchWord'] { text-decoration: underline; text-underline-offset: 2px; }
 .fbtn {
   position: relative; border: none; border-left: 1px solid var(--line); border-radius: 0 7px 7px 0; background: transparent;
   padding: 6px 9px; color: var(--text-2); display: flex; align-items: center;
@@ -197,7 +204,9 @@ main { flex: 1; display: flex; min-height: 0; }
   transition: border-color 0.12s, transform 0.12s, box-shadow 0.12s;
 }
 .card:hover { border-color: var(--line-2); transform: translateY(-1px); box-shadow: var(--shadow); }
-.card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 8px 24px var(--accent-soft); }
+/* チェックなし (処理しない) は薄く。チェックは ✓ と番号バッジで示す */
+.card:not(.selected):not(.held) .thumb { opacity: 0.5; }
+.card:not(.selected) .name { color: var(--text-3); }
 .card.focus::after {
   content: ''; position: absolute; inset: -5px; border-radius: 13px; border: 1px dashed var(--accent-line); pointer-events: none;
 }
@@ -309,8 +318,7 @@ main { flex: 1; display: flex; min-height: 0; }
 }
 .row { scroll-margin-top: 40px; position: relative; min-height: 76px; border-bottom: 1px solid var(--line); user-select: none; }
 .row:hover { background: var(--bg-2); }
-.row.selected { background: var(--accent-soft); }
-.row.selected::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent); }
+.row:not(.selected):not(.held) .rthumb { opacity: 0.5; }
 .row.focus { box-shadow: inset 0 0 0 1px var(--accent-line); }
 .row .rnum { font-family: var(--mono); font-weight: 800; color: var(--accent); text-align: center; }
 .row .rthumb {
@@ -467,3 +475,9 @@ footer {
 .autobtn:disabled { opacity: 1; cursor: default; }
 .autobtn.manual { background: transparent; color: var(--text-2); border: 1px dashed var(--line-2); }
 .autobtn.manual:hover { color: var(--accent); border-color: var(--accent-line); }
+
+/* 範囲選択 (チェックとは別。まとめて操作する対象) */
+.card.marked { background: rgba(91, 140, 255, 0.16); border-color: #5b8cff; box-shadow: 0 0 0 1px #5b8cff, 0 8px 24px rgba(91, 140, 255, 0.18); }
+.card.marked .thumb { box-shadow: inset 0 0 0 999px rgba(91, 140, 255, 0.12); }
+.row.marked { background: rgba(91, 140, 255, 0.14); }
+.row.marked::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: #5b8cff; }

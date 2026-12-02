@@ -46,8 +46,10 @@
         </div>
         <div class="searchbox">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5" /></svg>
-          <input id="filter" type="search" placeholder="検索" spellcheck="false"
-            title="スペース区切り: すべて含む&#10;-語: 除外&#10;a|b: どちらか&#10;*: 任意の文字列&#10;/正規表現/" />
+          <input id="filter" type="search" placeholder="検索 (Ctrl+F)" spellcheck="false" />
+          <button class="sopt" data-opt="searchRegex" tabindex="-1" title="正規表現">.*</button>
+          <button class="sopt" data-opt="searchCase" tabindex="-1" title="英大文字と小文字を区別">Aa</button>
+          <button class="sopt" data-opt="searchWord" tabindex="-1" title="単語単位">ab</button>
           <button id="btnFilter" class="fbtn" title="条件で絞り込み">
             <svg viewBox="0 0 24 24"><path d="M4 5h16l-6 8v5l-4 2v-7z" /></svg><span id="filterCount" hidden></span>
           </button>
@@ -64,7 +66,7 @@
       </div>
       <div class="chips" data-key="state">
         <span class="cap">状態</span>
-        <button data-v="">すべて</button><button data-v="active">対象</button><button data-v="held">除外</button><button data-v="custom">個別名あり</button><button data-v="selected">選択中</button>
+        <button data-v="">すべて</button><button data-v="active">対象</button><button data-v="held">除外</button><button data-v="custom">個別名あり</button><button data-v="selected">チェック済み</button>
       </div>
       <div class="chips" data-key="type">
         <span class="cap">形式</span>
@@ -173,8 +175,8 @@
         <div class="dock">
           <div class="target-row">
             <span id="selCount" class="cap"></span>
-            <button id="btnAll" title="除外以外をすべてチェック (Ctrl+A)">全選択</button>
-            <button id="btnNone" title="チェックをすべて外す (Esc)">全解除</button>
+            <button id="btnAll" title="表示中の画像 (除外以外) をすべてチェック">全チェック</button>
+            <button id="btnNone" title="チェックをすべて外す">チェック解除</button>
           </div>
           <div class="summary"><span id="planMsg"></span><button id="btnReview" class="link" title="一覧表示で新しい名前を確認・個別に編集 (Ctrl+2)">一覧で確認 ›</button></div>
           <button id="btnExec" class="primary"></button>
@@ -215,17 +217,17 @@
             </table>
           </section>
           <section>
-            <h4>チェック (処理する画像)</h4>
+            <h4>範囲選択とチェック</h4>
             <table>
-              <tr><td>Enter</td><td>カーソルの画像のチェック切り替え</td></tr>
-              <tr><td>Shift+矢印</td><td>範囲をチェック</td></tr>
-              <tr><td>Ctrl+A / Esc</td><td>全選択 / 全解除</td></tr>
-              <tr><td>H</td><td>除外 (全選択でもチェックされない)</td></tr>
-              <tr><td>クリック</td><td>カーソル移動 (Ctrl: チェック切替 / Shift: 範囲)</td></tr>
+              <tr><td>Shift+矢印 / クリック</td><td>範囲選択 (Ctrl+クリック: 追加・解除)</td></tr>
+              <tr><td>Ctrl+A / Esc</td><td>すべて範囲選択 / 範囲選択を解除</td></tr>
+              <tr><td>Enter</td><td>範囲選択 (無ければカーソル) のチェック ✓ 切り替え</td></tr>
+              <tr><td>H</td><td>除外 (全チェックでも対象にならない)</td></tr>
+              <tr><td>✓ ボタン</td><td>その画像のチェック切り替え</td></tr>
             </table>
           </section>
           <section>
-            <h4>名前・番号 (カーソルの画像)</h4>
+            <h4>名前・番号</h4>
             <table>
               <tr><td>F2</td><td>新しい名前を編集 (一覧表示へ)</td></tr>
               <tr><td>N</td><td>番号を指定</td></tr>
@@ -240,13 +242,13 @@
             <table>
               <tr><td>Ctrl+Enter</td><td>実行 (チェックした画像)</td></tr>
               <tr><td>Ctrl+Z</td><td>元に戻す</td></tr>
-              <tr><td>Ctrl+矢印</td><td>カーソルの画像を並べ替え</td></tr>
-              <tr><td>Ctrl+D / Delete</td><td>複製 / ごみ箱へ (カーソルの画像)</td></tr>
-              <tr><td>Ctrl+C</td><td>画像をクリップボードへ</td></tr>
+              <tr><td>Ctrl+矢印</td><td>並べ替え</td></tr>
+              <tr><td>Ctrl+D / Delete</td><td>複製 / ごみ箱へ (Backspace でも可)</td></tr>
+              <tr><td>Ctrl+C / Ctrl+V</td><td>画像をクリップボードへ / クリップボードの画像を取り込む</td></tr>
             </table>
           </section>
         </div>
-        <p>検索欄: <code>エラー 画面</code> 両方含む · <code>-copy</code> 除外 · <code>a|b</code> どちらか · <code>*</code> 任意 · <code>/正規表現/</code></p>
+        <p>Delete・Ctrl+D・Ctrl+C・H・B・Ctrl+矢印 は、範囲選択があればその画像すべて、無ければカーソルの画像が対象です。<br />検索 (Ctrl+F): 右の <code>.*</code> 正規表現 · <code>Aa</code> 英大文字と小文字を区別 · <code>ab</code> 単語単位 (サクラエディタと同様。対象はファイル名)</p>
         <div class="about"><span id="appVersion"></span><button id="btnCheckUpdate" class="link">更新を確認</button></div>
         <button id="btnHelpClose" class="primary">閉じる</button>
       </div>
