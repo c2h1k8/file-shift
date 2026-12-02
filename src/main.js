@@ -70,6 +70,7 @@ function createWindow() {
     minWidth: 900,
     minHeight: 600,
     title: 'FileShift',
+    icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     backgroundColor: '#f4f5f7',
     webPreferences: {

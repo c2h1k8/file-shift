@@ -12,7 +12,7 @@
   <body>
     <header class="topbar">
       <div class="brand">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="13" height="10" rx="2" /><path d="M8 19h10a3 3 0 0 0 3-3V9" /><path d="m15 16 3 3-3 3" /></svg>
+        <img src="../icon.png" alt="" />
         <span>File<b>Shift</b></span>
       </div>
 
@@ -157,7 +157,12 @@
             <button id="btnDestOpen" class="icon" title="エクスプローラーで開く">
               <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
             </button>
-            <select id="recentDest" title="最近の保存先"></select>
+            <div class="recent">
+              <button id="btnRecent" class="icon" title="最近の保存先">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></svg>
+              </button>
+              <div id="recentMenu" class="menu" hidden></div>
+            </div>
           </div>
           <div class="conflict-row">
             <span class="cap" title="保存先に同じ名前のファイルがあるとき。画像ごとの「同名」ボタン (O キー) で個別にも変えられます">同名ファイル</span>

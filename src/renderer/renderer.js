@@ -472,10 +472,12 @@ function makeCard(f) {
   c.dataset.path = f.path;
   c.draggable = true;
   c.innerHTML =
-    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div><div class="name"></div><div class="newname"></div><div class="badge" hidden></div>' +
-    '<button class="incbtn" tabindex="-1"></button>' +
-    '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button>' +
-    '<button class="cfbtn" tabindex="-1" hidden></button>';
+    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div><div class="name"></div>' +
+    '<div class="foot"><div class="newname"></div>' +
+    '<button class="cfbtn" tabindex="-1" hidden></button>' +
+    '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button></div>' +
+    '<div class="badge" hidden></div>' +
+    '<button class="incbtn" tabindex="-1"></button>';
   c.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   c.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   c.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
@@ -613,16 +615,23 @@ function renderItems() {
     const on = !held && sel;
     inc.classList.toggle('on', on);
     inc.title = held ? '除外中 (クリックで除外を解除してチェック)' : 'チェック = 処理する (Enter で切り替え)';
-    if (inc._on !== on) {
-      inc.innerHTML = on ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>' : '';
-      inc._on = on;
+    const incState = held ? 'held' : on ? 'on' : 'off';
+    if (inc._state !== incState) {
+      inc.innerHTML = on ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>' : held ? '除外' : '';
+      inc.classList.toggle('heldpill', held);
+      if (inc._state && incState !== 'held') {
+        inc.classList.remove('pop');
+        void inc.offsetWidth; // アニメーションを再生し直す
+        inc.classList.add('pop');
+      }
+      inc._state = incState;
     }
     node.classList.toggle('overwrite', !!p && p.status === 'overwrite');
     const cf = node.querySelector('.cfbtn');
     cf.hidden = !(p && p.conflict);
     if (!cf.hidden) {
       const pol = policyOf(f.path);
-      cf.textContent = `同名: ${CONFLICT_LABEL[pol]}`;
+      cf.textContent = { stop: '同名あり', overwrite: '上書き', free: '空き番号' }[pol];
       cf.dataset.pol = pol;
       cf.classList.toggle('own', S.conflictOv.has(f.path));
       cf.title = `${p.freedFrom || p.name} が既にあります。クリック / O キーで 止める → 上書き → 空き番号 を切り替え`;
@@ -715,6 +724,7 @@ function renderPlan() {
   const fr = S.plan.filter((p) => p.status === 'free').length;
   const owNote = (ow ? ` · ${ow} 件は上書き` : '') + (fr ? ` · ${fr} 件は空き番号で保存` : '');
   msg.className = ow ? 'warn' : '';
+  msg.title = '';
   if (!S.plan.length) msg.textContent = 'チェックした画像がありません (全選択: Ctrl+A)';
   else if (mode !== 'rename' && !S.settings.destDir) {
     msg.textContent = '保存先フォルダを選択してください';
@@ -722,8 +732,9 @@ function renderPlan() {
   } else if (S.plan.some((p) => isBad(p.status))) {
     const bad = S.plan.filter((p) => isBad(p.status));
     msg.textContent = `${bad.length} 件に問題: ${bad[0].name} — ${bad[0].message}`;
+    if (bad.some((p) => p.status === 'exists')) msg.textContent += ' (O キーで扱いを変更)';
     if (S.autoCount > 1 && !hasN()) msg.textContent += ' (複数ファイルには番号 {n} を入れてください)';
-    else if (bad.some((p) => p.status === 'exists')) msg.textContent += ' (「同名ファイル」の扱いを変えるか、画像の「同名」ボタン / O キーで個別に指定)';
+    else if (bad.some((p) => p.status === 'exists')) msg.title = '「同名ファイル」の扱いを変えるか、画像の「同名」ボタン / O キーで個別に指定';
     msg.className = 'bad';
   } else if (S.plan.every((p) => p.status === 'same')) msg.textContent = '名前に変更がありません';
   else {
@@ -1219,6 +1230,7 @@ async function swapDirs() {
 }
 
 function renderPaths() {
+  document.title = S.settings.srcDir ? `${basename(S.settings.srcDir)} — FileShift` : 'FileShift';
   const s = $('#srcPath');
   const d = $('#destPath');
   s.textContent = S.settings.srcDir || 'クリックしてキャプチャのフォルダを選択';
@@ -1232,10 +1244,28 @@ function renderPaths() {
   $('#btnSwap').disabled = !S.settings.destDir || !S.settings.srcDir;
   $('#destRow').classList.toggle('disabled', S.settings.mode === 'rename');
 }
+// 最近の保存先: フォルダ名 + パスの 2 段で表示するメニュー
 function renderRecentDests() {
-  const sel = $('#recentDest');
-  sel.replaceChildren(new Option('▾', ''), ...S.settings.recentDests.map((d) => new Option(d, d)));
-  sel.disabled = !S.settings.recentDests.length;
+  const list = S.settings.recentDests;
+  $('#btnRecent').disabled = !list.length;
+  $('#recentMenu').replaceChildren(
+    el('div', 'mhead', '最近の保存先'),
+    ...list.map((d) => {
+      const b = el('button', 'mi' + (d === S.settings.destDir ? ' cur' : ''));
+      b.tabIndex = -1;
+      b.append(el('b', '', basename(d)), el('small', '', d));
+      b.onclick = () => {
+        toggleRecent(false);
+        setDestDir(d);
+      };
+      return b;
+    })
+  );
+}
+function toggleRecent(open) {
+  const m = $('#recentMenu');
+  m.hidden = open === undefined ? !m.hidden : !open;
+  if (!m.hidden) renderRecentDests();
 }
 function renderPatternHistory() {
   $('#patternHistory').replaceChildren(...S.settings.patternHistory.map((p) => new Option(p)));
@@ -1516,10 +1546,13 @@ function bindEvents() {
   });
   $('#destPath').onclick = async () => setDestDir(await api.pickFolder(S.settings.destDir || S.settings.srcDir));
   $('#btnDestOpen').onclick = () => api.openPath(S.settings.destDir);
-  $('#recentDest').onchange = (e) => {
-    if (e.target.value) setDestDir(e.target.value);
-    e.target.value = '';
+  $('#btnRecent').onclick = (e) => {
+    e.stopPropagation();
+    toggleRecent();
   };
+  document.addEventListener('mousedown', (e) => {
+    if (!e.target.closest('#recentMenu, #btnRecent')) toggleRecent(false);
+  });
   $('#btnExec').onclick = execute;
   $('#btnReview').onclick = () => setViewMode('list');
   $('#btnHold').onclick = toggleHold;
@@ -1627,6 +1660,7 @@ function onKey(e) {
     if (k === 'Escape' || k === 'Enter') $('#help').hidden = true;
     return;
   }
+  if (!$('#recentMenu').hidden && k === 'Escape') return toggleRecent(false);
   if (!$('#viewer').hidden) {
     if (k === 'Escape' || k === ' ') closeViewer();
     else if (k === 'ArrowLeft' || k === 'ArrowUp') viewerStep(-1);

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffc24d"/>
+      <stop offset="1" stop-color="#f08a00"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".35"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#5a2e00" flood-opacity=".35"/>
+    </filter>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#shine)"/>
+  <!-- 後ろのキャプチャ -->
+  <g transform="rotate(-8 230 220)" opacity=".55">
+    <rect x="118" y="112" width="236" height="172" rx="22" fill="#fff6e6"/>
+  </g>
+  <!-- 手前のキャプチャ (画面) -->
+  <g filter="url(#sh)">
+    <rect x="92" y="150" width="260" height="190" rx="24" fill="#ffffff"/>
+    <path d="M92 174a24 24 0 0 1 24-24h212a24 24 0 0 1 24 24v18H92z" fill="#2a1c06"/>
+    <circle cx="118" cy="171" r="6" fill="#ff8a65"/><circle cx="138" cy="171" r="6" fill="#ffd54f"/><circle cx="158" cy="171" r="6" fill="#81c784"/>
+    <rect x="118" y="218" width="120" height="14" rx="7" fill="#f08a00"/>
+    <rect x="118" y="248" width="200" height="12" rx="6" fill="#e2e2e2"/>
+    <rect x="118" y="274" width="170" height="12" rx="6" fill="#e2e2e2"/>
+    <rect x="118" y="300" width="186" height="12" rx="6" fill="#e2e2e2"/>
+  </g>
+  <!-- 移す矢印 -->
+  <g filter="url(#sh)">
+    <circle cx="362" cy="354" r="82" fill="#2a1c06"/>
+    <path d="M318 354h76M366 322l32 32-32 32" fill="none" stroke="#ffc24d" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
