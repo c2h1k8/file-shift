@@ -18,6 +18,9 @@ const DEFAULTS = {
   viewMode: 'grid',
   thumbSize: 180,
   autoSelectNew: true,
+  searchRegex: false,
+  searchCase: false,
+  searchWord: false,
   conflict: 'stop', // 同名ファイルがあるとき: stop 止める / overwrite 上書き / free 空き番号で保存
   holds: [],
 };
@@ -30,7 +33,8 @@ const S = {
   filter: '',
   fconds: { period: '', state: '', type: '' },
   lastDir: { mtime: 'asc', name: 'asc' },
-  selected: new Set(),
+  selected: new Set(), // チェック (✓ = 実行で処理する画像)
+  marked: new Set(), // 範囲選択 (まとめて操作する画像。Enter でチェック切り替え)
   anchor: null,
   focus: null,
   manualOrder: [],
@@ -140,6 +144,7 @@ async function loadDir({ detectNew = false } = {}) {
   S.knownDir = dir;
   S.knownPaths = new Set(files.map((f) => f.path));
   for (const p of [...S.selected]) if (!S.knownPaths.has(p)) S.selected.delete(p);
+  for (const p of [...S.marked]) if (!S.knownPaths.has(p)) S.marked.delete(p);
   for (const p of [...S.overrides.keys()]) if (!S.knownPaths.has(p)) S.overrides.delete(p);
   for (const p of [...S.branches]) if (!S.knownPaths.has(p)) S.branches.delete(p);
   for (const p of [...S.pins.keys()]) if (!S.knownPaths.has(p)) S.pins.delete(p);
@@ -156,7 +161,11 @@ async function loadDir({ detectNew = false } = {}) {
   if (holdsChanged) save({ holds: [...S.holds] });
 
   // フォルダを開いたときは除外以外をすべてチェック (基本は全部対象、不要なものを外す)
-  if (!sameDir) S.selected = new Set(files.filter((f) => !S.holds.has(f.path)).map((f) => f.path));
+  if (!sameDir) {
+    const unchecked = S.restore ? S.restore.unchecked : new Set();
+    S.selected = new Set(files.filter((f) => !S.holds.has(f.path) && !unchecked.has(f.path)).map((f) => f.path));
+    if (S.restore?.focus && S.knownPaths.has(S.restore.focus)) S.focus = S.anchor = S.restore.focus;
+  }
   let fresh = [];
   if (detectNew && sameDir) {
     fresh = files.filter((f) => !prev.has(f.path) && !S.ownOutputs.has(f.path));
@@ -169,7 +178,14 @@ async function loadDir({ detectNew = false } = {}) {
     }
   }
   computeView();
+  // カーソルが無ければ先頭の画像に置く (削除・枝番などのキー操作がすぐ効くように)
+  if ((!S.focus || !S.view.some((f) => f.path === S.focus)) && S.view.length) S.focus = S.anchor = S.view[0].path;
   render();
+  if (S.restore && !sameDir) {
+    const top = S.restore.scroll;
+    S.restore = null;
+    requestAnimationFrame(() => ($('#items').scrollTop = top));
+  }
   for (const f of fresh) {
     const node = itemNode(f.path);
     if (!node) continue;
@@ -220,30 +236,28 @@ function computeView() {
 }
 
 // 検索語: スペース=AND, -語=除外, a|b=OR, *=任意, ?=1文字, /re/flags=正規表現
+// 検索 (サクラエディタ風): 正規表現 / 英大文字と小文字を区別 / 単語単位 の切り替え。対象はファイル名 (拡張子込み)
 function makeMatcher(q) {
-  q = (q || '').trim();
-  $('#filter').classList.remove('bad');
+  const box = $('#filter');
+  box.classList.remove('bad');
+  box.title = '';
   if (!q) return () => true;
-  const m = q.match(/^\/(.+)\/([a-z]*)$/);
-  if (m) {
-    try {
-      const re = new RegExp(m[1], m[2] || 'i');
-      return (name) => re.test(name);
-    } catch {
-      $('#filter').classList.add('bad');
-      return () => true;
-    }
+  const { searchRegex, searchCase, searchWord } = S.settings;
+  let src = searchRegex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let flags = searchCase ? '' : 'i';
+  if (searchWord) {
+    // 単語単位: 前後が文字・数字・_ でない位置だけに一致
+    src = `(?<![\\p{L}\\p{N}_])(?:${src})(?![\\p{L}\\p{N}_])`;
+    flags += 'u';
   }
-  const wild = (t) => new RegExp(t.replace(/[.+^${}()[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.'), 'i');
-  const terms = q.split(/\s+/).map((t) => {
-    const neg = t.length > 1 && t.startsWith('-');
-    return { neg, alts: (neg ? t.slice(1) : t).split('|').filter(Boolean).map(wild) };
-  });
-  return (name) =>
-    terms.every((t) => {
-      const hit = t.alts.some((re) => re.test(name));
-      return t.neg ? !hit : hit;
-    });
+  try {
+    const re = new RegExp(src, flags);
+    return (name) => re.test(name);
+  } catch (e) {
+    box.classList.add('bad');
+    box.title = `正規表現が正しくありません: ${e.message}`;
+    return () => true;
+  }
 }
 
 const selectedInOrder = () => S.view.filter((f) => S.selected.has(f.path));
@@ -372,6 +386,47 @@ async function ensureSubNext() {
   render();
 }
 
+// ---------- 前回の作業状態 (次回起動時に復元) ----------
+const saveSessionSoon = debounce(() => {
+  if (!S.settings.srcDir || S.knownDir !== S.settings.srcDir) return;
+  save({
+    session: {
+      srcDir: S.settings.srcDir,
+      // チェックを外した画像 (新しい画像は既定でチェックされるので「外したもの」を覚える)
+      unchecked: S.files.filter((f) => !S.selected.has(f.path) && !S.holds.has(f.path)).map((f) => f.path),
+      focus: S.focus,
+      manualOrder: S.manualOrder,
+      pins: [...S.pins],
+      subPins: [...S.subPins],
+      branches: [...S.branches],
+      overrides: [...S.overrides],
+      conflictOv: [...S.conflictOv],
+      filter: S.filter,
+      fconds: S.fconds,
+      filterOpen: !$('#filterBar').hidden,
+      scroll: Math.round($('#items').scrollTop),
+    },
+  });
+}, 600);
+
+function restoreSession() {
+  const ss = S.settings.session;
+  if (!ss || ss.srcDir !== S.settings.srcDir) return;
+  S.manualOrder = ss.manualOrder || [];
+  S.pins = new Map(ss.pins || []);
+  S.subPins = new Map(ss.subPins || []);
+  S.branches = new Set(ss.branches || []);
+  S.overrides = new Map(ss.overrides || []);
+  S.conflictOv = new Map(ss.conflictOv || []);
+  S.filter = ss.filter || '';
+  $('#filter').value = S.filter;
+  S.fconds = { period: '', state: '', type: '', ...(ss.fconds || {}) };
+  $('#filterBar').hidden = !ss.filterOpen;
+  $('#btnFilter').classList.toggle('open', !!ss.filterOpen);
+  syncFilter();
+  S.restore = { unchecked: new Set(ss.unchecked || []), focus: ss.focus, scroll: ss.scroll || 0 };
+}
+
 // ---------- 描画 ----------
 function render() {
   computePlan();
@@ -383,10 +438,11 @@ function render() {
   checkPlan();
   const selectable = S.view.filter((f) => !S.holds.has(f.path)).length;
   $('#selCount').textContent = `チェック ${S.plan.length} / ${selectable}`;
+  saveSessionSoon();
   $('#btnAll').disabled = S.plan.length === selectable;
   $('#btnNone').disabled = S.selected.size === 0;
   const heldN = S.files.filter((f) => S.holds.has(f.path)).length;
-  $('#counts').textContent = `${S.view.length}${S.view.length !== S.files.length ? `/${S.files.length}` : ''} 件 · 選択 ${S.selected.size}${heldN ? ` · 除外 ${heldN}` : ''}`;
+  $('#counts').textContent = `${S.view.length}${S.view.length !== S.files.length ? `/${S.files.length}` : ''} 件 · チェック ${S.selected.size}${S.marked.size ? ` · 範囲選択 ${S.marked.size}` : ''}${heldN ? ` · 除外 ${heldN}` : ''}`;
 }
 
 const cardCache = new Map();
@@ -416,10 +472,12 @@ function makeCard(f) {
   c.dataset.path = f.path;
   c.draggable = true;
   c.innerHTML =
-    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div><div class="name"></div><div class="newname"></div><div class="badge" hidden></div>' +
-    '<button class="incbtn" tabindex="-1"></button>' +
-    '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button>' +
-    '<button class="cfbtn" tabindex="-1" hidden></button>';
+    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div><div class="name"></div>' +
+    '<div class="foot"><div class="newname"></div>' +
+    '<button class="cfbtn" tabindex="-1" hidden></button>' +
+    '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button></div>' +
+    '<div class="badge" hidden></div>' +
+    '<button class="incbtn" tabindex="-1"></button>';
   c.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   c.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   c.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
@@ -546,6 +604,7 @@ function renderItems() {
       nn.classList.toggle('custom', !!p && p.custom);
     }
     node.classList.toggle('selected', sel);
+    node.classList.toggle('marked', S.marked.has(f.path));
     node.classList.toggle('held', held);
     const br = S.branches.has(f.path);
     node.classList.toggle('branch', br);
@@ -556,16 +615,23 @@ function renderItems() {
     const on = !held && sel;
     inc.classList.toggle('on', on);
     inc.title = held ? '除外中 (クリックで除外を解除してチェック)' : 'チェック = 処理する (Enter で切り替え)';
-    if (inc._on !== on) {
-      inc.innerHTML = on ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>' : '';
-      inc._on = on;
+    const incState = held ? 'held' : on ? 'on' : 'off';
+    if (inc._state !== incState) {
+      inc.innerHTML = on ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>' : held ? '除外' : '';
+      inc.classList.toggle('heldpill', held);
+      if (inc._state && incState !== 'held') {
+        inc.classList.remove('pop');
+        void inc.offsetWidth; // アニメーションを再生し直す
+        inc.classList.add('pop');
+      }
+      inc._state = incState;
     }
     node.classList.toggle('overwrite', !!p && p.status === 'overwrite');
     const cf = node.querySelector('.cfbtn');
     cf.hidden = !(p && p.conflict);
     if (!cf.hidden) {
       const pol = policyOf(f.path);
-      cf.textContent = `同名: ${CONFLICT_LABEL[pol]}`;
+      cf.textContent = { stop: '同名あり', overwrite: '上書き', free: '空き番号' }[pol];
       cf.dataset.pol = pol;
       cf.classList.toggle('own', S.conflictOv.has(f.path));
       cf.title = `${p.freedFrom || p.name} が既にあります。クリック / O キーで 止める → 上書き → 空き番号 を切り替え`;
@@ -590,8 +656,9 @@ function markFocus() {
 function currentFile() {
   return (S.focus && fileByPath(S.focus)) || selectedInOrder()[0] || null;
 }
-// 除外・枝番・複製・削除・並べ替えの対象: カーソルの画像 1 枚 (チェックの数に関係なく安全に)
+// Enter・除外・枝番・複製・削除・コピー・並べ替えの対象: 範囲選択があればその画像、無ければカーソルの画像
 function opTargets() {
+  if (S.marked.size) return S.view.filter((f) => S.marked.has(f.path));
   const f = S.focus && fileByPath(S.focus);
   return f ? [f] : [];
 }
@@ -619,7 +686,7 @@ function renderPreview() {
     img.src = f.url;
   }
   const dim = img.naturalWidth && img.dataset.loaded === f.url ? `${img.naturalWidth}×${img.naturalHeight} · ` : '';
-  const extra = S.selected.size > 1 ? ` · ほか ${S.selected.size - 1} 件選択中` : '';
+  const extra = S.marked.size > 1 ? ` · 範囲選択 ${S.marked.size} 件` : '';
   info.append(el('b', '', f.name),`${dim}${fmtSize(f.size)} · ${new Date(f.mtimeMs).toLocaleString()}${extra}`);
 }
 
@@ -657,6 +724,7 @@ function renderPlan() {
   const fr = S.plan.filter((p) => p.status === 'free').length;
   const owNote = (ow ? ` · ${ow} 件は上書き` : '') + (fr ? ` · ${fr} 件は空き番号で保存` : '');
   msg.className = ow ? 'warn' : '';
+  msg.title = '';
   if (!S.plan.length) msg.textContent = 'チェックした画像がありません (全選択: Ctrl+A)';
   else if (mode !== 'rename' && !S.settings.destDir) {
     msg.textContent = '保存先フォルダを選択してください';
@@ -664,8 +732,9 @@ function renderPlan() {
   } else if (S.plan.some((p) => isBad(p.status))) {
     const bad = S.plan.filter((p) => isBad(p.status));
     msg.textContent = `${bad.length} 件に問題: ${bad[0].name} — ${bad[0].message}`;
+    if (bad.some((p) => p.status === 'exists')) msg.textContent += ' (O キーで扱いを変更)';
     if (S.autoCount > 1 && !hasN()) msg.textContent += ' (複数ファイルには番号 {n} を入れてください)';
-    else if (bad.some((p) => p.status === 'exists')) msg.textContent += ' (「同名ファイル」の扱いを変えるか、画像の「同名」ボタン / O キーで個別に指定)';
+    else if (bad.some((p) => p.status === 'exists')) msg.title = '「同名ファイル」の扱いを変えるか、画像の「同名」ボタン / O キーで個別に指定';
     msg.className = 'bad';
   } else if (S.plan.every((p) => p.status === 'same')) msg.textContent = '名前に変更がありません';
   else {
@@ -892,11 +961,14 @@ async function duplicate() {
 
 async function trash() {
   const sel = opTargets();
-  if (!sel.length) return;
+  if (!sel.length) return status('削除する画像にカーソルを合わせてください (矢印キー / クリック)', 'error');
   const idxs = sel.map((f) => S.view.indexOf(f));
   const res = await api.trash(sel.map((f) => f.path));
   if (res.cancelled) return;
-  for (const f of sel) S.selected.delete(f.path);
+  for (const f of sel) {
+    S.selected.delete(f.path);
+    S.marked.delete(f.path);
+  }
   const after = S.view.slice(Math.max(...idxs) + 1).find((f) => !sel.includes(f));
   const before = S.view.slice(0, Math.min(...idxs)).reverse().find((f) => !sel.includes(f));
   S.focus = S.anchor = (after || before)?.path ?? null;
@@ -923,7 +995,31 @@ function toggleIncluded(path) {
   render();
 }
 function toggleTarget() {
-  if (S.focus) toggleIncluded(S.focus);
+  const t = opTargets();
+  if (!t.length) return;
+  if (t.length === 1) return toggleIncluded(t[0].path);
+  const allOn = t.every((f) => S.selected.has(f.path) && !S.holds.has(f.path));
+  let unheld = false;
+  for (const f of t) {
+    if (allOn) S.selected.delete(f.path);
+    else {
+      S.selected.add(f.path);
+      if (S.holds.delete(f.path)) unheld = true;
+    }
+  }
+  if (unheld) save({ holds: [...S.holds] });
+  status(allOn ? `${t.length} 件のチェックを外しました` : `${t.length} 件をチェックしました`);
+  computeView();
+  render();
+}
+function markAll() {
+  S.marked = new Set(S.view.map((f) => f.path));
+  render();
+}
+function clearMarks() {
+  if (!S.marked.size) return;
+  S.marked = new Set();
+  render();
 }
 function selectAll() {
   S.selected = new Set(S.view.filter((f) => !S.holds.has(f.path)).map((f) => f.path));
@@ -1025,14 +1121,15 @@ function selectOnly(p) {
   S.selected = new Set(p ? [p] : []);
   S.focus = S.anchor = p || null;
 }
+// 範囲選択 (from〜to)。additive なら既存の範囲選択に足す
 function selectRange(from, to, additive) {
   const paths = S.view.map((f) => f.path);
   let a = paths.indexOf(from);
   const b = paths.indexOf(to);
   if (a < 0) a = b;
   const [lo, hi] = a < b ? [a, b] : [b, a];
-  if (!additive) S.selected = new Set();
-  for (let i = lo; i <= hi; i++) S.selected.add(paths[i]);
+  if (!additive) S.marked = new Set();
+  for (let i = lo; i <= hi; i++) S.marked.add(paths[i]);
   S.focus = to;
 }
 function scrollToFocus() {
@@ -1053,8 +1150,13 @@ function moveFocus(delta, extend) {
   let i = paths.indexOf(S.focus);
   i = i < 0 ? 0 : Math.min(paths.length - 1, Math.max(0, i + delta));
   const p = paths[i];
-  if (extend) selectRange(S.anchor || p, p, true);
-  else S.focus = S.anchor = p;
+  if (extend) {
+    if (!S.anchor) S.anchor = S.focus || p;
+    selectRange(S.anchor, p, false);
+  } else {
+    S.marked = new Set();
+    S.focus = S.anchor = p;
+  }
   render();
   scrollToFocus();
 }
@@ -1128,6 +1230,7 @@ async function swapDirs() {
 }
 
 function renderPaths() {
+  document.title = S.settings.srcDir ? `${basename(S.settings.srcDir)} — FileShift` : 'FileShift';
   const s = $('#srcPath');
   const d = $('#destPath');
   s.textContent = S.settings.srcDir || 'クリックしてキャプチャのフォルダを選択';
@@ -1141,10 +1244,28 @@ function renderPaths() {
   $('#btnSwap').disabled = !S.settings.destDir || !S.settings.srcDir;
   $('#destRow').classList.toggle('disabled', S.settings.mode === 'rename');
 }
+// 最近の保存先: フォルダ名 + パスの 2 段で表示するメニュー
 function renderRecentDests() {
-  const sel = $('#recentDest');
-  sel.replaceChildren(new Option('▾', ''), ...S.settings.recentDests.map((d) => new Option(d, d)));
-  sel.disabled = !S.settings.recentDests.length;
+  const list = S.settings.recentDests;
+  $('#btnRecent').disabled = !list.length;
+  $('#recentMenu').replaceChildren(
+    el('div', 'mhead', '最近の保存先'),
+    ...list.map((d) => {
+      const b = el('button', 'mi' + (d === S.settings.destDir ? ' cur' : ''));
+      b.tabIndex = -1;
+      b.append(el('b', '', basename(d)), el('small', '', d));
+      b.onclick = () => {
+        toggleRecent(false);
+        setDestDir(d);
+      };
+      return b;
+    })
+  );
+}
+function toggleRecent(open) {
+  const m = $('#recentMenu');
+  m.hidden = open === undefined ? !m.hidden : !open;
+  if (!m.hidden) renderRecentDests();
 }
 function renderPatternHistory() {
   $('#patternHistory').replaceChildren(...S.settings.patternHistory.map((p) => new Option(p)));
@@ -1168,12 +1289,26 @@ function bindEvents() {
     box.focus();
     if (!item || e.button !== 0) return;
     const p = item.dataset.path;
-    if (e.shiftKey) selectRange(S.anchor || p, p, true);
+    S.pendingClear = null;
+    if (e.shiftKey) selectRange(S.anchor || S.focus || p, p, e.ctrlKey || e.metaKey);
     else if (e.ctrlKey || e.metaKey) {
-      S.selected.has(p) ? S.selected.delete(p) : S.selected.add(p);
+      S.marked.has(p) ? S.marked.delete(p) : S.marked.add(p);
       S.focus = S.anchor = p;
-    } else S.focus = S.anchor = p;
+    } else {
+      // 範囲選択中の画像をつかんだときはドラッグのために解除を mouseup まで待つ
+      if (S.marked.has(p) && S.marked.size > 1) S.pendingClear = p;
+      else S.marked = new Set();
+      S.focus = S.anchor = p;
+    }
     render();
+  });
+  box.addEventListener('mouseup', (e) => {
+    const item = itemOf(e.target);
+    if (S.pendingClear && item && item.dataset.path === S.pendingClear) {
+      S.marked = new Set();
+      render();
+    }
+    S.pendingClear = null;
   });
   box.addEventListener('dblclick', (e) => {
     if (e.target.closest('input, button')) return;
@@ -1193,7 +1328,8 @@ function bindEvents() {
     if (!item) return;
     S.pendingSingle = null;
     const p = item.dataset.path;
-    dragPaths = S.selected.has(p) ? selectedInOrder().map((f) => f.path) : [p];
+    S.pendingClear = null;
+    dragPaths = S.marked.has(p) ? S.view.filter((f) => S.marked.has(f.path)).map((f) => f.path) : [p];
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('application/x-fileshift', '1');
   });
@@ -1305,10 +1441,18 @@ function bindEvents() {
     setSort(key, dir === 'asc' ? 'desc' : 'asc');
   };
   $('#filter').oninput = debounce((e) => {
-    S.filter = e.target.value.trim();
+    S.filter = e.target.value;
     computeView();
     render();
   }, 120);
+  document.querySelectorAll('.sopt').forEach((b) => {
+    b.onclick = () => {
+      save({ [b.dataset.opt]: !S.settings[b.dataset.opt] });
+      syncSearchOpts();
+      computeView();
+      render();
+    };
+  });
   $('#btnFilter').onclick = () => {
     $('#filterBar').hidden = !$('#filterBar').hidden;
     $('#btnFilter').classList.toggle('open', !$('#filterBar').hidden);
@@ -1402,10 +1546,13 @@ function bindEvents() {
   });
   $('#destPath').onclick = async () => setDestDir(await api.pickFolder(S.settings.destDir || S.settings.srcDir));
   $('#btnDestOpen').onclick = () => api.openPath(S.settings.destDir);
-  $('#recentDest').onchange = (e) => {
-    if (e.target.value) setDestDir(e.target.value);
-    e.target.value = '';
+  $('#btnRecent').onclick = (e) => {
+    e.stopPropagation();
+    toggleRecent();
   };
+  document.addEventListener('mousedown', (e) => {
+    if (!e.target.closest('#recentMenu, #btnRecent')) toggleRecent(false);
+  });
   $('#btnExec').onclick = execute;
   $('#btnReview').onclick = () => setViewMode('list');
   $('#btnHold').onclick = toggleHold;
@@ -1424,6 +1571,7 @@ function bindEvents() {
   api.onUpdate(renderUpdate);
   api.updateState().then(renderUpdate);
 
+  $('#items').addEventListener('scroll', () => saveSessionSoon(), { passive: true });
   api.onChanged(() => loadDir({ detectNew: true }));
   window.addEventListener('focus', () => loadDir({ detectNew: true }));
   document.addEventListener('keydown', onKey);
@@ -1472,12 +1620,33 @@ function renderUpdate(st) {
   box.hidden = !box.childNodes.length;
 }
 
+// Ctrl+V: クリップボードの画像 / コピーしたファイルを元フォルダへ取り込む (チェック済み・カーソル付き)
+async function pasteFromClipboard() {
+  let res;
+  try {
+    res = await api.paste(S.settings.srcDir);
+  } catch (e) {
+    res = { ok: false, error: e.message };
+  }
+  if (!res.ok) return status(res.error, 'error');
+  for (const p of res.paths) {
+    S.ownOutputs.add(p); // 新着扱いの二重処理を避ける
+    S.selected.add(p);
+  }
+  S.focus = S.anchor = res.paths[res.paths.length - 1];
+  await loadDir();
+  scrollToFocus();
+  const what = { image: 'クリップボードの画像を取り込みました', file: 'コピーしたファイルを取り込みました', dup: '複製しました' }[res.kind];
+  status(`${what}: ${res.paths.map(basename).join(', ')}  (Ctrl+Z で取り消し)`, 'ok');
+}
+
+// Ctrl+C: 範囲選択 (無ければカーソル) の画像をコピー。Excel などへは先頭の 1 枚、アプリ内の Ctrl+V では全部を複製
 async function copyToClipboard() {
-  const f = currentFile();
-  // (クリップボードへはカーソルの画像 1 枚)
-  if (!f) return;
-  const ok = await api.copyImage(f.path);
-  status(ok ? `クリップボードへコピーしました: ${f.name}` : 'この形式はクリップボードへコピーできません (PNG / JPEG のみ)', ok ? 'ok' : 'error');
+  const t = opTargets();
+  if (!t.length) return;
+  const ok = await api.copyImage(t.map((f) => f.path));
+  if (!ok) return status('この形式はクリップボードへコピーできません (PNG / JPEG のみ)', 'error');
+  status(t.length > 1 ? `${t.length} 件をコピーしました (Ctrl+V で複製 / 他のアプリへは先頭の 1 枚)` : `クリップボードへコピーしました: ${t[0].name}`, 'ok');
 }
 
 function onKey(e) {
@@ -1491,6 +1660,7 @@ function onKey(e) {
     if (k === 'Escape' || k === 'Enter') $('#help').hidden = true;
     return;
   }
+  if (!$('#recentMenu').hidden && k === 'Escape') return toggleRecent(false);
   if (!$('#viewer').hidden) {
     if (k === 'Escape' || k === ' ') closeViewer();
     else if (k === 'ArrowLeft' || k === 'ArrowUp') viewerStep(-1);
@@ -1507,6 +1677,12 @@ function onKey(e) {
     return;
   }
   if (ctrl && (k === '1' || k === '2')) return e.preventDefault(), setViewMode(k === '1' ? 'grid' : 'list');
+  if (ctrl && lk === 'f') {
+    e.preventDefault();
+    $('#filter').focus();
+    $('#filter').select();
+    return;
+  }
   // 実行は Ctrl+Enter (どこからでも)
   if (ctrl && k === 'Enter') {
     e.preventDefault();
@@ -1543,9 +1719,10 @@ function onKey(e) {
   }
 
   if (ctrl && lk === 'z') return e.preventDefault(), undo();
-  if (ctrl && lk === 'a') return e.preventDefault(), selectAll();
+  if (ctrl && lk === 'a') return e.preventDefault(), markAll();
   if (ctrl && lk === 'd') return e.preventDefault(), duplicate();
   if (ctrl && lk === 'c') return e.preventDefault(), copyToClipboard();
+  if (ctrl && lk === 'v') return e.preventDefault(), pasteFromClipboard();
   if (!ctrl && lk === 'h') return e.preventDefault(), toggleHold();
   if (!ctrl && lk === 'b' && e.shiftKey) {
     e.preventDefault();
@@ -1556,10 +1733,10 @@ function onKey(e) {
   }
   if (!ctrl && lk === 'b') return e.preventDefault(), toggleBranch();
   if (!ctrl && lk === 'o') return e.preventDefault(), S.focus && cycleConflict(S.focus);
-  if (k === 'Delete') return e.preventDefault(), trash();
+  if (k === 'Delete' || k === 'Backspace') return e.preventDefault(), trash();
   if (k === 'Enter' && !t.matches('button')) return e.preventDefault(), toggleTarget();
   if (k === ' ' && !t.matches('button')) return e.preventDefault(), openViewer();
-  if (k === 'Escape') return selectNone();
+  if (k === 'Escape') return clearMarks();
   const cols = gridColumns();
   const moves = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols, Home: -1e9, End: 1e9 };
   if (S.settings.viewMode === 'list') Object.assign(moves, { ArrowLeft: 0, ArrowRight: 0 });
@@ -1592,6 +1769,9 @@ function syncSort() {
   btn.querySelector('span').textContent = key === 'manual' ? 'ドラッグ' : labels[S.settings.sort];
   btn.classList.toggle('desc', dir === 'desc');
   btn.disabled = key === 'manual';
+}
+function syncSearchOpts() {
+  document.querySelectorAll('.sopt').forEach((b) => b.classList.toggle('on', !!S.settings[b.dataset.opt]));
 }
 function syncFilter() {
   document.querySelectorAll('#filterBar .chips').forEach((g) => {
@@ -1643,6 +1823,7 @@ function syncInputs() {
   document.querySelectorAll('input[name="conflict"]').forEach((r) => (r.checked = r.value === (s.conflict || 'stop')));
   syncSort();
   syncFilter();
+  syncSearchOpts();
   $('#thumbSize').value = s.thumbSize;
   document.documentElement.style.setProperty('--thumb', `${s.thumbSize}px`);
   $('#pattern').value = s.pattern;
@@ -1667,6 +1848,7 @@ async function init() {
   renderRecentDests();
   renderPatternHistory();
   bindEvents();
+  restoreSession();
   if (S.settings.srcDir) await api.watch(S.settings.srcDir);
   await loadDir();
   await refreshNextNumber();

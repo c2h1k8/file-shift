@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('api', {
   showItem: inv('shell:show'),
   openPath: inv('shell:open'),
   copyImage: inv('clip:image'),
+  paste: inv('clip:paste'),
   startDrag: (files) => ipcRenderer.send('drag:start', files),
   pathForFile: (file) => webUtils.getPathForFile(file),
   updateState: inv('update:state'),
