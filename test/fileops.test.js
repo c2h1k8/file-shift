@@ -195,3 +195,53 @@ test('freeName は空いている枝番を返す / op ごとの上書き指定',
   );
   assert.deepStrictEqual(res.map((r) => r.status), ['overwrite', 'exists']);
 });
+
+test('振り分け: 無いサブフォルダは作られ、作ったフォルダを返す / 空なら片付けられる', async () => {
+  const src = tmpdir();
+  const dest = tmpdir();
+  const a = touch(src, 'a.png');
+  const b = touch(src, 'b.png');
+  const r = await ops.executeOps(
+    [
+      { src: a, dst: path.join(dest, 'TC-011', 'x_001.png') },
+      { src: b, dst: path.join(dest, 'TC-012', 'x_001.png') },
+    ],
+    'move'
+  );
+  assert.ok(r.ok, r.error);
+  assert.strictEqual(r.created.length, 2);
+  assert.ok(fs.existsSync(path.join(dest, 'TC-011', 'x_001.png')));
+  // 元に戻す相当: ファイルを戻してから空のフォルダを片付ける
+  for (const d of r.done) await ops.moveFile(d.dst, d.src);
+  await ops.removeEmptyDirs(r.created);
+  assert.ok(!fs.existsSync(path.join(dest, 'TC-011')));
+  assert.ok(!fs.existsSync(path.join(dest, 'TC-012')));
+});
+
+test('removeEmptyDirs は中身のあるフォルダを消さない / listDirs はフォルダだけ返す', async () => {
+  const d = tmpdir();
+  fs.mkdirSync(path.join(d, 'TC-2'));
+  fs.mkdirSync(path.join(d, 'TC-10'));
+  fs.mkdirSync(path.join(d, '.hidden'));
+  touch(path.join(d, 'TC-2'), 'keep.png');
+  touch(d, 'file.png');
+  assert.deepStrictEqual(await ops.listDirs(d), [
+    { name: 'TC-2', files: 1 },
+    { name: 'TC-10', files: 0 },
+  ]);
+  await ops.removeEmptyDirs([path.join(d, 'TC-2'), path.join(d, 'TC-10')]);
+  assert.ok(fs.existsSync(path.join(d, 'TC-2', 'keep.png')));
+  assert.ok(!fs.existsSync(path.join(d, 'TC-10')));
+  assert.deepStrictEqual(await ops.listDirs(path.join(d, 'nothing')), []);
+});
+
+test('removeEmptyDir は空のフォルダだけ消す', async () => {
+  const d = tmpdir();
+  fs.mkdirSync(path.join(d, 'empty', 'inner'), { recursive: true });
+  fs.mkdirSync(path.join(d, 'full'));
+  touch(path.join(d, 'full'), 'evi_001.png');
+  assert.strictEqual(await ops.removeEmptyDir(path.join(d, 'empty')), true);
+  assert.strictEqual(await ops.removeEmptyDir(path.join(d, 'full')), false);
+  assert.ok(!fs.existsSync(path.join(d, 'empty')));
+  assert.ok(fs.existsSync(path.join(d, 'full', 'evi_001.png')));
+});

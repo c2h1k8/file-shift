@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, ClipboardItem, nativeImage, Menu, net, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, ClipboardItem, nativeImage, Menu, net, screen, nativeTheme, globalShortcut } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
@@ -72,7 +72,7 @@ function createWindow() {
     title: 'FileShift',
     icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
-    backgroundColor: '#f4f5f7',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0e0f11' : '#eceae6',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -177,6 +177,7 @@ ipcMain.handle('update:open', (_e, url) => {
 
 app.whenReady().then(() => {
   loadSettings();
+  nativeTheme.themeSource = THEMES.includes(settings.theme) ? settings.theme : 'system';
   // Alt キーで隠しメニューが出ないようにメニューは無し (Mac で開発するときだけ入力欄のコピペ用に編集メニュー)
   Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }]) : null);
   createWindow();
@@ -196,6 +197,14 @@ app.on('window-all-closed', () => app.quit());
 const withUrl = (f) => ({ ...f, url: `${pathToFileURL(f.path).href}?v=${Math.round(f.mtimeMs)}` });
 
 ipcMain.handle('settings:get', () => settings);
+// 表示テーマ: system (Windows の設定に合わせる) / light / dark。タイトルバーの色も切り替わる
+const THEMES = ['system', 'light', 'dark'];
+ipcMain.handle('theme:set', (_e, theme) => {
+  if (!THEMES.includes(theme)) return;
+  nativeTheme.themeSource = theme;
+  settings.theme = theme;
+  saveSettingsSoon();
+});
 ipcMain.handle('settings:set', (_e, patch) => {
   Object.assign(settings, patch);
   saveSettingsSoon();
@@ -247,7 +256,7 @@ ipcMain.handle('ops:check', (_e, list, mode, opts = {}) => ops.checkOps(toOps(li
 
 ipcMain.handle('ops:execute', async (_e, list, mode, opts = {}) => {
   const r = await ops.executeOps(toOps(list), mode, { overwrite: !!opts.overwrite, backupDir: backupDir() });
-  if (r.done.length) pushUndo({ kind: 'exec', mode, done: r.done });
+  if (r.done.length) pushUndo({ kind: 'exec', mode, done: r.done, created: r.created });
   return r;
 });
 
@@ -294,6 +303,8 @@ ipcMain.handle('ops:undo', async () => {
     const r = await ops.executeOps(reverse, 'move');
     if (!r.ok) return { ok: false, error: '元に戻せませんでした: ' + r.error };
   }
+  // 実行で作ったサブフォルダ (振り分け先) は空になっていれば片付ける
+  await ops.removeEmptyDirs(entry.created);
   // 上書きで退避したファイルを元の場所へ戻す
   let restored = 0;
   for (const d of entry.done) {
@@ -309,6 +320,65 @@ ipcMain.handle('ops:undo', async () => {
 });
 
 ipcMain.handle('ops:maxNumber', (_e, dir, pattern) => ops.maxNumber(dir, pattern));
+ipcMain.handle('fs:listDirs', (_e, dir) => ops.listDirs(dir));
+// 空のフォルダを消す (振り分け先の候補で 0 件のもの。中にファイルがあれば消さない)
+ipcMain.handle('fs:removeEmptyDir', (_e, dir) => ops.removeEmptyDir(dir));
+
+// ---------- 振り分け先の切り替えキー (ほかのアプリを使っている間も効く) ----------
+// Ctrl+Alt+1〜9: 新しいキャプチャの振り分け先をそのグループに / Ctrl+Alt+0: 保存先の直下
+let osd = null;
+let osdTimer = null;
+const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+// 切り替えたことを画面の下に一瞬だけ出す (フォーカスは奪わない)
+function showOsd(label, color) {
+  const W = 380;
+  const H = 72;
+  const { workArea: wa } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  if (!osd || osd.isDestroyed()) {
+    osd = new BrowserWindow({
+      width: W, height: H, show: false, frame: false, transparent: true, resizable: false, movable: false,
+      focusable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false,
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+    });
+    osd.setIgnoreMouseEvents(true);
+    osd.setAlwaysOnTop(true, 'screen-saver');
+  }
+  osd.setBounds({ x: Math.round(wa.x + (wa.width - W) / 2), y: Math.round(wa.y + wa.height - H - 48), width: W, height: H });
+  const dot = color ? `<i style="width:12px;height:12px;border-radius:50%;background:${escHtml(color)};flex:none"></i>` : '';
+  const html = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:transparent;font-family:'Segoe UI Variable Text','Segoe UI','Yu Gothic UI',sans-serif">
+<div style="display:flex;align-items:center;gap:10px;padding:12px 20px;border-radius:14px;background:rgba(28,29,33,.92);color:#eceef1;font-size:15px;box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:${W - 24}px">
+<span style="color:#a6abb4;font-size:12px;white-space:nowrap">新しいキャプチャ →</span>${dot}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(label)}</b></div>`;
+  osd.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  osd.showInactive();
+  clearTimeout(osdTimer);
+  osdTimer = setTimeout(() => osd && !osd.isDestroyed() && osd.hide(), 1500);
+}
+// groups: [{ name, color }]。登録できなかったキーを返す
+ipcMain.handle('groups:hotkeys', (_e, { enabled, groups = [] } = {}) => {
+  globalShortcut.unregisterAll();
+  const failed = [];
+  if (!enabled || !groups.length) return { failed };
+  const reg = (n, fn) => {
+    const acc = `CommandOrControl+Alt+${n}`;
+    try {
+      if (!globalShortcut.register(acc, fn)) failed.push(`Ctrl+Alt+${n}`);
+    } catch {
+      failed.push(`Ctrl+Alt+${n}`);
+    }
+  };
+  groups.slice(0, 9).forEach((g, i) =>
+    reg(i + 1, () => {
+      showOsd(`${i + 1}  ${g.name}`, g.color);
+      if (win && !win.isDestroyed()) win.webContents.send('group:activate', i);
+    })
+  );
+  reg(0, () => {
+    showOsd('保存先の直下 (振り分けなし)');
+    if (win && !win.isDestroyed()) win.webContents.send('group:activate', -1);
+  });
+  return { failed };
+});
+app.on('will-quit', () => globalShortcut.unregisterAll());
 
 ipcMain.handle('shell:show', (_e, p) => shell.showItemInFolder(p));
 ipcMain.handle('shell:open', (_e, p) => shell.openPath(p));

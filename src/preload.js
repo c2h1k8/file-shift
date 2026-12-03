@@ -5,6 +5,7 @@ const inv = (ch) => (...args) => ipcRenderer.invoke(ch, ...args);
 
 contextBridge.exposeInMainWorld('api', {
   getSettings: inv('settings:get'),
+  setTheme: inv('theme:set'),
   setSettings: inv('settings:set'),
   pickFolder: inv('dialog:folder'),
   resolveDir: inv('fs:resolveDir'),
@@ -17,6 +18,10 @@ contextBridge.exposeInMainWorld('api', {
   trash: inv('ops:trash'),
   undo: inv('ops:undo'),
   maxNumber: inv('ops:maxNumber'),
+  listDirs: inv('fs:listDirs'),
+  removeEmptyDir: inv('fs:removeEmptyDir'),
+  setGroupHotkeys: inv('groups:hotkeys'),
+  onGroupActivate: (cb) => ipcRenderer.on('group:activate', (_e, i) => cb(i)),
   freeName: inv('fs:freeName'),
   showItem: inv('shell:show'),
   openPath: inv('shell:open'),
