@@ -23,7 +23,16 @@ const DEFAULTS = {
   searchWord: false,
   conflict: 'stop', // 同名ファイルがあるとき: stop 止める / overwrite 上書き / free 空き番号で保存
   holds: [],
+  sideWidth: 400, // 操作パネルの幅 (右に置くとき)
+  sideHeight: 280, // 操作パネルの高さ (下に置くとき)
+  panelPos: 'right', // 操作パネルの位置: right / bottom / auto (狭いときだけ下)
+  theme: 'system', // system (Windows に合わせる) / light / dark
+  groups: [], // 振り分け先 [{ id, name (サブフォルダ名), color }]
+  activeGroup: null, // 新しいキャプチャを入れる振り分け先 (null = 未振り分け)
+  groupHotkeys: true, // Ctrl+Alt+1〜9 (ほかのアプリ使用中も) で振り分け先を切り替える
 };
+const PANEL_DEFAULT = { w: 400, h: 280 };
+const AUTO_BOTTOM_BELOW = 1100; // 「自動」でこの幅未満なら下に置く
 
 const S = {
   settings: {},
@@ -45,6 +54,9 @@ const S = {
   subPins: new Map(), // path -> 指定した枝番
   branches: new Set(), // 枝番にする画像 (直前の画像の番号に _01, _02… を付ける)
   subNext: new Map(), // 番号ごとの枝番の開始値 (保存先の続き)
+  groupOf: new Map(), // path -> 振り分け先の id
+  groupFilter: null, // タブの絞り込み: null すべて / 'none' 未振り分け / 振り分け先の id
+  groupNext: new Map(), // 振り分け先ごとの番号の開始値 (そのフォルダの続き)
   counterStack: [], // 実行前の番号 (元に戻す用)
   plan: [],
   autoCount: 0,
@@ -149,6 +161,7 @@ async function loadDir({ detectNew = false } = {}) {
   for (const p of [...S.branches]) if (!S.knownPaths.has(p)) S.branches.delete(p);
   for (const p of [...S.pins.keys()]) if (!S.knownPaths.has(p)) S.pins.delete(p);
   for (const p of [...S.subPins.keys()]) if (!S.knownPaths.has(p)) S.subPins.delete(p);
+  for (const p of [...S.groupOf.keys()]) if (!S.knownPaths.has(p)) S.groupOf.delete(p);
   if (S.focus && !S.knownPaths.has(S.focus)) S.focus = null;
   // このフォルダから消えたファイルの除外は解除
   let holdsChanged = false;
@@ -169,6 +182,7 @@ async function loadDir({ detectNew = false } = {}) {
   let fresh = [];
   if (detectNew && sameDir) {
     fresh = files.filter((f) => !prev.has(f.path) && !S.ownOutputs.has(f.path));
+    assignToActive(fresh.map((f) => f.path));
     if (fresh.length && S.settings.autoSelectNew) {
       // 新しいキャプチャはチェック済みで追加し、カーソルを合わせる
       for (const f of fresh) S.selected.add(f.path);
@@ -216,8 +230,11 @@ function computeView() {
   const { period, state, type } = S.fconds;
   const now = Date.now();
   const today0 = new Date().setHours(0, 0, 0, 0);
+  const gf = groupsOn() ? S.groupFilter : null;
   v = v.filter((f) => {
     if (!match(f.name)) return false;
+    if (gf === 'none' && groupById(S.groupOf.get(f.path))) return false;
+    if (gf && gf !== 'none' && S.groupOf.get(f.path) !== gf) return false;
     if (period === '10m' && f.mtimeMs < now - 10 * 60e3) return false;
     if (period === '1h' && f.mtimeMs < now - 60 * 60e3) return false;
     if (period === 'today' && f.mtimeMs < today0) return false;
@@ -279,7 +296,7 @@ function cycleConflict(path) {
   status(`${basename(path)}: 同名ファイルがあるときは「${CONFLICT_LABEL[next]}」`);
 }
 
-// 処理対象: 「すべて」なら表示中の画像、「選択のみ」なら選択した画像 (どちらも除外を除く)
+// 処理対象: チェックした画像 (除外を除く)
 function planFiles() {
   return selectedInOrder().filter((f) => !S.holds.has(f.path));
 }
@@ -287,26 +304,44 @@ function planFiles() {
 function computePlan() {
   const { mode, destDir } = S.settings;
   const files = planFiles();
+  if (!groupsOn()) S.plan = planSequence(files, mode === 'rename' ? null : destDir, num('start'));
+  else {
+    // 振り分けていない画像は保存先の直下 (開始番号から)、振り分け先はそれぞれのフォルダの続きから
+    const root = files.filter((f) => !groupOfFile(f.path));
+    S.plan = root.length ? planSequence(root, destDir, num('start')) : [];
+    for (const g of groups()) {
+      const gf = files.filter((f) => S.groupOf.get(f.path) === g.id);
+      if (gf.length) S.plan.push(...planSequence(gf, groupDir(g), groupStart(g), g));
+    }
+  }
+  const auto = S.plan.filter((p) => !p.custom);
+  S.autoCount = auto.length;
+  const ns = auto.map((p) => p.n).filter((n) => n !== null);
+  S.nRange = ns.length ? [Math.min(...ns), Math.max(...ns)] : null;
+  S.planOk = false;
+}
+
+// 1 つの保存先への並びに番号・枝番を振る。dir が null なら名前変更 (元の場所のまま)
+function planSequence(files, dir, start, group = null) {
   const numbered = hasN();
+  const ndir = dir ?? S.settings.srcDir; // 番号・枝番の続きを調べるフォルダ
   // 番号を指定した (枝番でない) 画像の番号は自動採番で使わない
   const reserved = new Set(
     files.filter((f) => numbered && !S.overrides.has(f.path) && S.pins.has(f.path) && !S.branches.has(f.path)).map((f) => S.pins.get(f.path))
   );
-  let nextN = num('start');
+  let nextN = start;
   const takeN = () => {
     while (reserved.has(nextN)) nextN++;
     return nextN++;
   };
   const subUsed = new Map(); // 番号 -> 最後に使った枝番
   const nextSub = (n) => {
-    const v = (subUsed.has(n) ? subUsed.get(n) : subStart(n) - 1) + 1;
+    const v = (subUsed.has(n) ? subUsed.get(n) : subStart(n, ndir) - 1) + 1;
     subUsed.set(n, v);
     return v;
   };
-  let k = 0; // 自動で名前を付けたファイル数
   let curN = null; // 直前の画像の番号
-  const ns = [];
-  S.plan = files.map((f) => {
+  return files.map((f, i) => {
     const custom = S.overrides.has(f.path);
     const pin = numbered && S.pins.has(f.path) ? S.pins.get(f.path) : null;
     let stem;
@@ -318,7 +353,7 @@ function computePlan() {
     else {
       if (numbered && S.branches.has(f.path)) {
         // 枝番: 指定番号 > 直前の画像の番号 > 既存の最後の番号 (開始番号 - 1)
-        const base = pin ?? curN ?? (num('start') > 1 ? num('start') - 1 : null);
+        const base = pin ?? curN ?? (start > 1 ? start - 1 : null);
         if (base !== null) {
           branch = true;
           cont = pin === null && curN === null;
@@ -326,15 +361,13 @@ function computePlan() {
           if (S.subPins.has(f.path)) {
             // 指定した枝番。後ろの自動の枝番はその続きから
             s = S.subPins.get(f.path);
-            subUsed.set(n, Math.max(subUsed.has(n) ? subUsed.get(n) : subStart(n) - 1, s));
+            subUsed.set(n, Math.max(subUsed.has(n) ? subUsed.get(n) : subStart(n, ndir) - 1, s));
           } else s = nextSub(n);
         }
       }
       if (!branch) n = pin ?? takeN();
       curN = n;
       stem = applyPattern(pattern(), n, s, f);
-      ns.push(n);
-      k++;
     }
     return {
       src: f.path,
@@ -347,41 +380,84 @@ function computePlan() {
       branch,
       cont,
       pinned: pin !== null,
-      dstDir: mode === 'rename' ? f.dir : destDir,
+      seq: i + 1, // この保存先の中で何番目に処理するか (チェックの丸に出す)
+      group: group ? group.id : null,
+      numDir: ndir,
+      dstDir: dir ?? f.dir,
       status: 'pending',
       message: '',
     };
   });
-  S.autoCount = k;
-  S.nRange = ns.length ? [Math.min(...ns), Math.max(...ns)] : null;
-  S.planOk = false;
 }
 
 const numberDir = () => (S.settings.mode === 'rename' ? S.settings.srcDir : S.settings.destDir);
-const subKey = (n) => `${numberDir()}|${pattern()}|${S.settings.digits}|${S.settings.subSep}|${n}`;
-// 番号 n の枝番の開始値 = 保存先にある最大の枝番 + 1
-function subStart(n) {
-  const v = S.subNext.get(subKey(n));
+const subKey = (n, dir) => `${dir}|${pattern()}|${S.settings.digits}|${S.settings.subSep}|${n}`;
+// 番号 n の枝番の開始値 = そのフォルダにある最大の枝番 + 1
+function subStart(n, dir = numberDir()) {
+  const v = S.subNext.get(subKey(n, dir));
   return v == null ? 1 : v;
 }
 let subFetching = false;
 async function ensureSubNext() {
-  if (subFetching || !numberDir()) return;
-  const need = [...new Set(S.plan.filter((p) => p.branch).map((p) => p.n))].filter((n) => !S.subNext.has(subKey(n)));
+  if (subFetching) return;
+  const seen = new Set();
+  const need = [];
+  for (const p of S.plan) {
+    if (!p.branch || !p.numDir) continue;
+    const k = subKey(p.n, p.numDir);
+    if (seen.has(k) || S.subNext.has(k)) continue;
+    seen.add(k);
+    need.push(p);
+  }
   if (!need.length) return;
   subFetching = true;
   try {
-    for (const n of need) {
+    for (const p of need) {
       const search = patternWithS()
         .split('{n}')
-        .join(pad(n, S.settings.digits))
+        .join(pad(p.n, S.settings.digits))
         .split('{s}')
         .join((S.settings.subSep ?? '_') + '{n}');
-      const max = await api.maxNumber(numberDir(), search);
-      S.subNext.set(subKey(n), max === null ? 1 : max + 1);
+      const max = await api.maxNumber(p.numDir, search);
+      S.subNext.set(subKey(p.n, p.numDir), max === null ? 1 : max + 1);
     }
   } finally {
     subFetching = false;
+  }
+  render();
+}
+
+// ---------- 振り分け先 (保存先の中のサブフォルダ) ----------
+// 色は作ったときに決めて変えない (並べ替え・削除で色が入れ替わらないように)
+const GROUP_COLORS = ['#2bb5a6', '#f0607a', '#8cc43f', '#2ab3d9', '#c46ce0', '#ef7d3c', '#3fa66b', '#c0584a', '#8a94a6'];
+const MAX_GROUPS = 9;
+const groups = () => S.settings.groups || [];
+const groupsOn = () => groups().length > 0 && S.settings.mode !== 'rename';
+const groupById = (id) => groups().find((g) => g.id === id) || null;
+const groupIdx = (id) => groups().findIndex((g) => g.id === id);
+const groupColor = (g) => GROUP_COLORS[(g?.color ?? 0) % GROUP_COLORS.length];
+const groupOfFile = (path) => (groupsOn() ? groupById(S.groupOf.get(path)) : null);
+const joinPath = (dir, name) => {
+  const sep = dir.includes('\\') || !dir.includes('/') ? '\\' : '/';
+  return dir.replace(/[\\/]+$/, '') + sep + name;
+};
+const groupDir = (g) => joinPath(S.settings.destDir || '', g.name);
+// 振り分け先の番号の開始値 = そのフォルダにある最大の番号 + 1
+const groupKey = (g) => `${groupDir(g)}|${pattern()}|${S.settings.digits}|${S.settings.subSep}`;
+const groupStart = (g) => S.groupNext.get(groupKey(g)) ?? 1;
+let groupFetching = false;
+async function ensureGroupNext() {
+  if (groupFetching || !groupsOn() || !S.settings.destDir || !hasN()) return;
+  const need = groups().filter((g) => !S.groupNext.has(groupKey(g)));
+  if (!need.length) return;
+  groupFetching = true;
+  try {
+    for (const g of need) {
+      const max = await api.maxNumber(groupDir(g), patternWithS());
+      S.groupNext.set(groupKey(g), max === null ? 1 : max + 1);
+    }
+  } finally {
+    groupFetching = false;
   }
   render();
 }
@@ -401,6 +477,8 @@ const saveSessionSoon = debounce(() => {
       branches: [...S.branches],
       overrides: [...S.overrides],
       conflictOv: [...S.conflictOv],
+      groupOf: [...S.groupOf],
+      groupFilter: S.groupFilter,
       filter: S.filter,
       fconds: S.fconds,
       filterOpen: !$('#filterBar').hidden,
@@ -418,6 +496,8 @@ function restoreSession() {
   S.branches = new Set(ss.branches || []);
   S.overrides = new Map(ss.overrides || []);
   S.conflictOv = new Map(ss.conflictOv || []);
+  S.groupOf = new Map((ss.groupOf || []).filter(([, id]) => groupById(id)));
+  S.groupFilter = ss.groupFilter && (ss.groupFilter === 'none' || groupById(ss.groupFilter)) ? ss.groupFilter : null;
   S.filter = ss.filter || '';
   $('#filter').value = S.filter;
   S.fconds = { period: '', state: '', type: '', ...(ss.fconds || {}) };
@@ -431,6 +511,8 @@ function restoreSession() {
 function render() {
   computePlan();
   ensureSubNext();
+  ensureGroupNext();
+  renderGroups();
   renderItems();
   renderPreview();
   renderNaming();
@@ -445,6 +527,7 @@ function render() {
   $('#counts').textContent = `${S.view.length}${S.view.length !== S.files.length ? `/${S.files.length}` : ''} 件 · チェック ${S.selected.size}${S.marked.size ? ` · 範囲選択 ${S.marked.size}` : ''}${heldN ? ` · 除外 ${heldN}` : ''}`;
 }
 
+let dragPaths = null; // 一覧からドラッグ中の画像
 const cardCache = new Map();
 const rowCache = new Map();
 let listHead = null;
@@ -472,12 +555,15 @@ function makeCard(f) {
   c.dataset.path = f.path;
   c.draggable = true;
   c.innerHTML =
-    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div><div class="name"></div>' +
+    // 新しい名前 (出力) を上、元の名前を下に
+    '<div class="thumb"><img loading="lazy" decoding="async" alt=""></div>' +
     '<div class="foot"><div class="newname"></div>' +
     '<button class="cfbtn" tabindex="-1" hidden></button>' +
     '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button></div>' +
-    '<div class="badge" hidden></div>' +
-    '<button class="incbtn" tabindex="-1"></button>';
+    '<div class="name"></div>' +
+    '<button class="incbtn" tabindex="-1"></button>' +
+    '<button class="gpill" tabindex="-1" hidden></button>';
+  c.querySelector('.gpill').addEventListener('click', (e) => openGroupMenu(e.currentTarget, f.path));
   c.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   c.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   c.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
@@ -487,9 +573,9 @@ function makeRow(f) {
   const r = el('div', 'row');
   r.dataset.path = f.path;
   r.innerHTML =
-    '<div class="rnum"><button class="incbtn" tabindex="-1"></button><span></span></div>' +
+    '<div class="rnum"><button class="incbtn" tabindex="-1"></button></div>' +
     '<div class="rthumb" draggable="true"><img loading="lazy" decoding="async" alt=""></div>' +
-    '<div class="rname"><div></div><div class="rmeta"><span class="held-tag" hidden>除外</span><span class="m"></span></div></div>' +
+    '<div class="rname"><div></div><div class="rmeta"><button class="gpill" tabindex="-1" hidden></button><span class="held-tag" hidden>除外</span><span class="m"></span></div></div>' +
     '<div class="rpin"><input class="num" tabindex="-1" inputmode="numeric" autocomplete="off" spellcheck="false" title="この画像の番号を指定 (空欄で自動)"></div>' +
     '<div class="rbr"><button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button>' +
     '<input class="num subpin" tabindex="-1" inputmode="numeric" autocomplete="off" spellcheck="false" title="枝番の数値を指定 (Shift+B / 空欄で自動)"></div>' +
@@ -514,6 +600,7 @@ function makeRow(f) {
   r.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   r.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   r.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
+  r.querySelector('.gpill').addEventListener('click', (e) => openGroupMenu(e.currentTarget, f.path));
   const pinInput = r.querySelector('.rpin input');
   numericInput(pinInput, { min: 0, max: 99999, allowEmpty: true });
   pinInput.addEventListener('focus', () => {
@@ -548,6 +635,7 @@ function renderItems() {
   const box = $('#items');
   const list = S.settings.viewMode === 'list';
   box.className = list ? 'list' : 'grid';
+  $('#thumbSize').hidden = list; // サムネイルの大きさは一覧表示では使わない
   const planBy = new Map(S.plan.map((p, i) => [p.src, { ...p, i }]));
   const nodes = [];
   if (list) {
@@ -568,7 +656,6 @@ function renderItems() {
       node.querySelector('.rname div').textContent = f.name;
       node.querySelector('.rmeta .m').textContent = `${new Date(f.mtimeMs).toLocaleString()} · ${fmtSize(f.size)}`;
       node.querySelector('.rmeta .held-tag').hidden = !held;
-      node.querySelector('.rnum span').textContent = p ? p.i + 1 : '';
       const pinIn = node.querySelector('.rpin input');
       if (document.activeElement !== pinIn) pinIn.value = S.pins.has(f.path) ? S.pins.get(f.path) : '';
       pinIn.placeholder = p && p.n !== null && !p.pinned ? pad(p.n, S.settings.digits) : '';
@@ -595,10 +682,7 @@ function renderItems() {
       setImg(node, f);
       node.querySelector('.name').textContent = f.name;
       node.title = `${f.name}\n${new Date(f.mtimeMs).toLocaleString()}  ${fmtSize(f.size)}`;
-      const badge = node.querySelector('.badge');
       const nn = node.querySelector('.newname');
-      badge.hidden = !p;
-      badge.textContent = p ? p.i + 1 : '';
       nn.textContent = p ? p.name : '';
       nn.classList.toggle('bad', !!p && isBad(p.status));
       nn.classList.toggle('custom', !!p && p.custom);
@@ -610,14 +694,16 @@ function renderItems() {
     node.classList.toggle('branch', br);
     node.classList.toggle('branch-active', !!p && p.branch);
     node.querySelector('.brbtn').classList.toggle('on', br);
-    // ✓ = この画像が処理されるか (選択モードでは「選択中かつ除外していない」)
+    // チェックの丸 = この画像を処理するか。チェック中は中に処理する順番を出す
     const inc = node.querySelector('.incbtn');
     const on = !held && sel;
     inc.classList.toggle('on', on);
-    inc.title = held ? '除外中 (クリックで除外を解除してチェック)' : 'チェック = 処理する (Enter で切り替え)';
+    inc.title = held ? '除外中 (クリックで除外を解除してチェック)' : on ? `${p ? p.seq : ''} 番目に処理 (クリック / Enter でチェックを外す)` : 'チェックすると処理する (Enter で切り替え)';
+    const label = held ? '除外' : on ? String(p ? p.seq : '✓') : '';
+    renderGroupPill(node.querySelector('.gpill'), f.path, held);
+    if (inc.textContent !== label) inc.textContent = label;
     const incState = held ? 'held' : on ? 'on' : 'off';
     if (inc._state !== incState) {
-      inc.innerHTML = on ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>' : held ? '除外' : '';
       inc.classList.toggle('heldpill', held);
       if (inc._state && incState !== 'held') {
         inc.classList.remove('pop');
@@ -691,13 +777,17 @@ function renderPreview() {
 }
 
 function renderNaming() {
+  const grouped = groupsOn();
+  $('#counterN').title = grouped ? '開始番号は保存先の直下に置く画像の番号です。振り分け先はそれぞれのフォルダにある番号の続きから振ります' : '';
+  const ag = grouped && groupById(S.settings.activeGroup);
+  const startN = ag ? groupStart(ag) : num('start');
   $('#counterN').classList.toggle('dim', !hasN());
   $('#counterS').classList.toggle('dim', !hasN());
   // 枝番の付き方の例 (名前に {s} が無ければ末尾に付く)
   const ex = $('#subExample');
   if (hasN()) {
     const f = { name: 'capture.png', ext: '', mtimeMs: Date.now() };
-    const n = num('start');
+    const n = startN;
     ex.replaceChildren('例: ', applyPattern(pattern(), n, null, f), ' → ', el('b', '', applyPattern(pattern(), n, 1, f)));
     ex.title = hasS() ? '「枝番位置」の場所に枝番が入ります' : '名前の末尾に枝番が付きます (途中に入れるには「枝番位置」を置く)';
   } else ex.replaceChildren('名前に番号が無いと使えません');
@@ -706,7 +796,7 @@ function renderNaming() {
   nn.hidden = S.plan.length > 0;
   if (!nn.hidden) {
     const f = { name: 'capture.png', ext: '.png', mtimeMs: Date.now() };
-    nn.replaceChildren('次の名前: ', el('b', '', applyPattern(pattern(), num('start'), null, f) + f.ext));
+    nn.replaceChildren('次の名前: ', el('b', '', applyPattern(pattern(), startN, null, f) + f.ext));
   }
 }
 
@@ -746,8 +836,23 @@ function renderPlan() {
       const br = S.plan.filter((p) => p.branch).length;
       names += ` (番号 ${pad(a, d)}${a !== b ? `〜${pad(b, d)}` : ''}${br ? ` · 枝番 ${br} 件` : ''})`;
     }
-    msg.textContent = (mode === 'rename' ? `${names} に名前を変更します` : `${names} を保存先へ${MODE_LABEL[mode]}します`) + owNote + heldNote;
+    if (groupsOn()) {
+      // 例: TC-011 7 件 (008〜014) · TC-012 6 件 (015〜020) を移動します
+      const d = S.settings.digits;
+      const part = (label, ps) => {
+        if (!ps.length) return null;
+        const gn = ps.filter((p) => p.n !== null).map((p) => p.n);
+        const range = gn.length ? ` (${pad(Math.min(...gn), d)}${Math.min(...gn) !== Math.max(...gn) ? `〜${pad(Math.max(...gn), d)}` : ''})` : '';
+        return `${label} ${ps.length} 件${range}`;
+      };
+      const live = S.plan.filter((p) => p.status !== 'same');
+      const parts = [part('直下', live.filter((p) => !p.group)), ...groups().map((g) => part(g.name, live.filter((p) => p.group === g.id)))].filter(Boolean);
+      msg.textContent = `${parts.join(' · ')} を${MODE_LABEL[mode]}します` + owNote + heldNote;
+    } else
+      msg.textContent = (mode === 'rename' ? `${names} に名前を変更します` : `${names} を「${basename(S.settings.destDir)}」へ${MODE_LABEL[mode]}します`) + owNote + heldNote;
   }
+  // 実行バーでは 2 行で切れるので、全文はマウスを乗せて見られるように
+  if (!msg.title) msg.title = msg.textContent;
 }
 
 let planSeq = 0;
@@ -792,7 +897,8 @@ async function checkPlan() {
 
 // 保存先の既存ファイルから続きの番号を求める (枝番付きのファイルも数える)
 async function refreshNextNumber() {
-  if (!S.settings.autoNext || !hasN() || !numberDir()) return;
+  S.groupNext.clear(); // 振り分け先の続きは次の描画で読み直す
+  if (!S.settings.autoNext || !hasN() || !numberDir()) return groupsOn() ? render() : undefined;
   const max = await api.maxNumber(numberDir(), patternWithS());
   const next = max === null ? 1 : max + 1;
   S.subNext.clear();
@@ -800,6 +906,15 @@ async function refreshNextNumber() {
   render();
 }
 const refreshNextNumberSoon = debounce(refreshNextNumber, 250);
+
+// 元フォルダと保存先を読み直す (エクスプローラーで保存先のファイルを消した・追加したときなど)
+// 続きの番号・枝番・同名ファイルの判定が保存先の今の中身で計算し直される
+async function reloadAll({ detectNew = false } = {}) {
+  S.subNext.clear();
+  await loadDir({ detectNew });
+  await refreshNextNumber();
+}
+const reloadOnFocus = debounce(() => reloadAll({ detectNew: true }), 150);
 
 // ---------- 操作 ----------
 async function execute() {
@@ -812,9 +927,9 @@ async function execute() {
   const mode = S.settings.mode;
   const plan = S.plan.filter((p) => runnable(p.status));
   // 自動で振った番号 (指定番号・枝番以外) の最大値 → 次の開始番号
-  const autoNs = S.plan.filter((p) => p.n !== null && !p.pinned && !p.branch).map((p) => p.n);
+  const autoNs = S.plan.filter((p) => p.n !== null && !p.pinned && !p.branch && !p.group).map((p) => p.n); // 直下の分だけ
   const autoMax = autoNs.length ? Math.max(...autoNs) : null;
-  const before = { start: num('start'), branches: [...S.branches], pins: [...S.pins], subPins: [...S.subPins] };
+  const before = { start: num('start'), branches: [...S.branches], pins: [...S.pins], subPins: [...S.subPins], groupOf: [...S.groupOf] };
   // 移動後のカーソル: 処理した画像の後ろにある残りの画像
   const done0 = new Set(plan.map((p) => p.src));
   const lastIdx = Math.max(-1, ...S.view.map((f, i) => (done0.has(f.path) ? i : -1)));
@@ -847,6 +962,7 @@ async function execute() {
     const map = new Map(res.done.map((d) => [d.src, d.dst]));
     S.selected = new Set([...S.selected].map((p) => map.get(p) || p));
     S.manualOrder = S.manualOrder.map((p) => map.get(p) || p);
+    S.groupOf = new Map([...S.groupOf].map(([p, g]) => [map.get(p) || p, g]));
     S.focus = map.get(S.focus) || S.focus;
     S.anchor = map.get(S.anchor) || S.anchor;
   } else if (mode === 'move') {
@@ -865,7 +981,7 @@ async function execute() {
   S.subNext.clear();
   await loadDir();
   await refreshNextNumber();
-  const where = mode === 'rename' ? '' : ` → ${S.settings.destDir}`;
+  const where = mode === 'rename' ? '' : groupsOn() ? ` → ${[...new Set(plan.map((p) => groupById(p.group)?.name || '直下'))].join(' / ')}` : ` → ${S.settings.destDir}`;
   const ow = res.done.filter((d) => d.backup).length;
   status(`${n} 件を${MODE_LABEL[mode]}しました${ow ? ` (上書き ${ow} 件)` : ''}${where}  (Ctrl+Z で元に戻せます)`, 'ok');
   scrollToFocus();
@@ -930,6 +1046,7 @@ async function undo() {
       S.branches = new Set(c.branches);
       S.pins = new Map(c.pins);
       S.subPins = new Map(c.subPins || []);
+      for (const [p, g] of c.groupOf || []) if (groupById(g)) S.groupOf.set(p, g);
     }
   }
   S.subNext.clear();
@@ -1231,16 +1348,18 @@ async function swapDirs() {
 
 function renderPaths() {
   document.title = S.settings.srcDir ? `${basename(S.settings.srcDir)} — FileShift` : 'FileShift';
-  const s = $('#srcPath');
-  const d = $('#destPath');
-  s.textContent = S.settings.srcDir || 'クリックしてキャプチャのフォルダを選択';
-  s.title = S.settings.srcDir || '';
-  s.classList.toggle('unset', !S.settings.srcDir);
-  d.textContent = S.settings.destDir || 'クリックして保存先を選択';
-  d.title = S.settings.destDir || '';
-  d.classList.toggle('unset', !S.settings.destDir);
-  $('#btnSrcOpen').disabled = !S.settings.srcDir;
-  $('#btnDestOpen').disabled = !S.settings.destDir;
+  const { srcDir, destDir, mode } = S.settings;
+  // フォルダ名を大きく、親のパスを小さく
+  const chip = (node, dir, empty, tip) => {
+    node.replaceChildren(el('b', '', dir ? basename(dir) || dir : empty), el('small', '', dir ? dirOf(dir) || dir : tip));
+    node.title = dir ? `${dir}\n(クリックで変更)` : '';
+    node.classList.toggle('unset', !dir);
+  };
+  chip($('#srcPath'), srcDir, '元フォルダを選ぶ', 'キャプチャの保存場所');
+  if (mode === 'rename') chip($('#destPath'), '', '元フォルダのまま', '名前だけ変更します');
+  else chip($('#destPath'), destDir, '保存先を選ぶ', 'クリックしてフォルダを選択');
+  $('#btnSrcOpen').disabled = !srcDir;
+  $('#btnDestOpen').disabled = !destDir;
   $('#btnSwap').disabled = !S.settings.destDir || !S.settings.srcDir;
   $('#destRow').classList.toggle('disabled', S.settings.mode === 'rename');
 }
@@ -1253,7 +1372,18 @@ function renderRecentDests() {
     ...list.map((d) => {
       const b = el('button', 'mi' + (d === S.settings.destDir ? ' cur' : ''));
       b.tabIndex = -1;
-      b.append(el('b', '', basename(d)), el('small', '', d));
+      // × で一覧から外す (フォルダそのものは消さない)
+      const rm = el('span', 'mrm', '×');
+      rm.title = '一覧から外す (フォルダは消えません)';
+      rm.onmousedown = (e) => e.stopPropagation();
+      rm.onclick = (e) => {
+        e.stopPropagation();
+        save({ recentDests: S.settings.recentDests.filter((x) => x !== d) });
+        renderRecentDests();
+        if (!S.settings.recentDests.length) toggleRecent(false);
+        status(`「${basename(d)}」を最近の保存先から外しました`);
+      };
+      b.append(el('b', '', basename(d)), el('small', '', d), rm);
       b.onclick = () => {
         toggleRecent(false);
         setDestDir(d);
@@ -1265,7 +1395,19 @@ function renderRecentDests() {
 function toggleRecent(open) {
   const m = $('#recentMenu');
   m.hidden = open === undefined ? !m.hidden : !open;
-  if (!m.hidden) renderRecentDests();
+  if (m.hidden) return;
+  renderRecentDests();
+  // ボタンの上に右端をそろえて開く (上に入りきらなければ下へ)
+  const r = $('#btnRecent').getBoundingClientRect();
+  m.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+  const h = m.offsetHeight;
+  if (r.top - 6 - h >= 8) {
+    m.style.top = '';
+    m.style.bottom = `${window.innerHeight - r.top + 6}px`;
+  } else {
+    m.style.bottom = '';
+    m.style.top = `${Math.min(r.bottom + 6, window.innerHeight - h - 8)}px`;
+  }
 }
 function renderPatternHistory() {
   $('#patternHistory').replaceChildren(...S.settings.patternHistory.map((p) => new Option(p)));
@@ -1316,8 +1458,7 @@ function bindEvents() {
     if (item) openViewer(item.dataset.path);
   });
 
-  // 並べ替えドラッグ
-  let dragPaths = null;
+  // 並べ替えドラッグ (dragPaths は振り分け先のタブへのドロップでも使う)
   const clearDropMarks = () => box.querySelectorAll('.drop-before,.drop-after').forEach((c) => c.classList.remove('drop-before', 'drop-after'));
   const dropAfter = (item, e) => {
     const r = item.getBoundingClientRect();
@@ -1397,7 +1538,8 @@ function bindEvents() {
   // プレビューから外部アプリ (Excel 等) へドラッグ
   $('#previewImg').addEventListener('dragstart', (e) => {
     e.preventDefault();
-    const files = S.selected.size > 1 ? selectedInOrder().map((f) => f.path) : [currentFile()?.path].filter(Boolean);
+    // 他の操作と同じく、範囲選択があればその画像、無ければカーソルの画像 (チェックの数には関係しない)
+    const files = opTargets().map((f) => f.path);
     if (files.length) api.startDrag(files);
   });
   $('#previewImg').addEventListener('dblclick', () => openViewer());
@@ -1430,7 +1572,10 @@ function bindEvents() {
   // ツールバー
   $('#srcPath').onclick = async () => setSrcDir(await api.pickFolder(S.settings.srcDir));
   $('#btnSrcOpen').onclick = () => api.openPath(S.settings.srcDir);
-  $('#btnReload').onclick = () => loadDir();
+  $('#btnReload').onclick = async () => {
+    await reloadAll();
+    status('再読み込みしました');
+  };
   document.querySelectorAll('input[name="view"]').forEach((r) => (r.onchange = () => setViewMode(r.value)));
   document.querySelectorAll('input[name="sortKey"]').forEach((r) => {
     r.onchange = () => setSort(r.value);
@@ -1457,7 +1602,7 @@ function bindEvents() {
     $('#filterBar').hidden = !$('#filterBar').hidden;
     $('#btnFilter').classList.toggle('open', !$('#filterBar').hidden);
   };
-  document.querySelectorAll('#filterBar .chips').forEach((g) => {
+  document.querySelectorAll('#filterBar .chips[data-key]').forEach((g) => {
     g.addEventListener('click', (e) => {
       const b = e.target.closest('button');
       if (!b) return;
@@ -1546,6 +1691,9 @@ function bindEvents() {
   });
   $('#destPath').onclick = async () => setDestDir(await api.pickFolder(S.settings.destDir || S.settings.srcDir));
   $('#btnDestOpen').onclick = () => api.openPath(S.settings.destDir);
+  bindSettings();
+  bindSplitter();
+  bindGroups();
   $('#btnRecent').onclick = (e) => {
     e.stopPropagation();
     toggleRecent();
@@ -1565,7 +1713,12 @@ function bindEvents() {
     $('#viewer').classList.toggle('actual');
   };
   $('#viewer').onclick = closeViewer;
-  $('#btnHelp').onclick = () => ($('#help').hidden = false);
+  $('#btnHelp').onclick = openHelp;
+  // Mac ではキーの表記を ⌘ ⌥ ⇧ に
+  if (IS_MAC)
+    document.querySelectorAll('#help kbd').forEach((k) => {
+      k.textContent = k.textContent.replace('Ctrl+Alt+', '⌘⌥').replace('Ctrl+', '⌘').replace('Shift+', '⇧').replace('Delete', '⌫').replace(/^Ctrl$/, '⌘').replace(/^Shift$/, '⇧');
+    });
   $('#btnHelpClose').onclick = () => ($('#help').hidden = true);
   $('#btnCheckUpdate').onclick = () => api.checkUpdate();
   api.onUpdate(renderUpdate);
@@ -1573,8 +1726,435 @@ function bindEvents() {
 
   $('#items').addEventListener('scroll', () => saveSessionSoon(), { passive: true });
   api.onChanged(() => loadDir({ detectNew: true }));
-  window.addEventListener('focus', () => loadDir({ detectNew: true }));
+  // アプリに戻ってきたときは保存先も読み直す (エクスプローラーでの削除などを反映)
+  window.addEventListener('focus', reloadOnFocus);
   document.addEventListener('keydown', onKey);
+}
+
+// ---------- 振り分け先の操作 ----------
+// 新しいキャプチャ・貼り付けた画像を、今の振り分け先へ
+function assignToActive(paths) {
+  const g = groupsOn() && groupById(S.settings.activeGroup);
+  if (!g) return;
+  for (const p of paths) S.groupOf.set(p, g.id);
+}
+function assignGroup(paths, id) {
+  for (const p of paths) {
+    if (id) {
+      S.groupOf.set(p, id);
+      // 振り分けたら処理する画像にする (除外は除外のまま)
+      if (!S.holds.has(p)) S.selected.add(p);
+    } else S.groupOf.delete(p);
+  }
+  const g = groupById(id);
+  status(g ? `${paths.length} 件を「${g.name}」へ振り分けました` : `${paths.length} 件を直下 (振り分けなし) に戻しました`);
+  computeView();
+  render();
+}
+function setActiveGroup(id, fromKey = false) {
+  if (id && !groupById(id)) return;
+  save({ activeGroup: id || null });
+  // 個別のテストを見ているときは、表示もそのテストへ (すべて を見ているときはそのまま)
+  if (S.groupFilter !== null) {
+    S.groupFilter = id || 'none';
+    computeView();
+  }
+  render();
+  const g = groupById(id);
+  if (!fromKey) status(g ? `新しいキャプチャは「${g.name}」へ振り分けます (${HOTKEY}+${groupIdx(id) + 1})` : `新しいキャプチャは保存先の直下へ (${HOTKEY}+0)`);
+  else status(g ? `新しいキャプチャ → ${g.name} (${HOTKEY}+${groupIdx(id) + 1})` : `新しいキャプチャ → 直下 (${HOTKEY}+0)`);
+}
+function setGroupFilter(f) {
+  S.groupFilter = f;
+  computeView();
+  render();
+}
+function saveGroups(list) {
+  save({ groups: list });
+  syncGroupHotkeys();
+}
+// Ctrl+Alt+1〜9 を OS に登録 (ほかのアプリを使っている間も効く)
+async function syncGroupHotkeys() {
+  const on = !!S.settings.groupHotkeys && groups().length > 0;
+  const res = await api.setGroupHotkeys({ enabled: on, groups: groups().map((g) => ({ name: g.name, color: groupColor(g) })) });
+  if (res?.failed?.length) status(`${res.failed.join(', ')} はほかのアプリが使っているため登録できませんでした`, 'error');
+}
+
+// 上のタブ = 今作業しているテスト: [すべて] [0 直下] [1 TC-011] [2 TC-012] …
+//   直下・振り分け先のタブを押す → その画像だけを表示し、新しいキャプチャもそこへ
+//   すべて → 全体を見渡す (新しいキャプチャの行き先は変えない。行き先のタブに点を付けて示す)
+//   画像をタブへドロップするとそこへ振り分け
+function renderGroups() {
+  const bar = $('#groupBar');
+  bar.hidden = !groupsOn();
+  $('#btnGroupNew').hidden = S.settings.mode === 'rename';
+  if (bar.hidden) return;
+  // 件数 = 今回処理する (チェック済み・除外以外) 画像の数。表示中のタブに関係なく数える
+  const todo = S.allSorted.filter((f) => S.selected.has(f.path) && !S.holds.has(f.path));
+  const count = (id) => todo.filter((f) => (groupById(S.groupOf.get(f.path))?.id ?? null) === id).length;
+  const dest = groupById(S.settings.activeGroup)?.id ?? null;
+  const view = S.groupFilter; // null すべて / 'none' 直下 / id
+  const tab = (key, id, label, n) => {
+    const g = groupById(id);
+    const isAll = id === undefined;
+    const viewKey = isAll ? null : id ?? 'none';
+    const b = el('button', 'gtab' + (view === viewKey ? ' on' : '') + (!isAll && dest === id ? ' dest' : '') + (g ? ' group' : isAll ? ' all' : ' root'));
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', String(view === viewKey));
+    if (g) b.style.setProperty('--g', groupColor(g));
+    if (key !== null) b.append(el('kbd', '', key));
+    if (!isAll) b.append(el('i', 'gdot'));
+    b.append(el('span', 'gname', label), el('span', 'gcount', String(n)));
+    b.onclick = () => (isAll ? setGroupFilter(null) : openGroupTab(id));
+    if (!isAll) {
+      b.addEventListener('dragover', (e) => {
+        if (!dragPaths) return;
+        e.preventDefault();
+        b.classList.add('drop');
+      });
+      b.addEventListener('dragleave', () => b.classList.remove('drop'));
+      b.addEventListener('drop', (e) => {
+        if (!dragPaths) return;
+        e.preventDefault();
+        e.stopPropagation();
+        b.classList.remove('drop');
+        assignGroup(dragPaths, id);
+        dragPaths = null;
+      });
+    }
+    return b;
+  };
+  const destNote = (isDest) => (isDest ? '\n● 新しいキャプチャはここへ入ります' : '');
+  const all = tab(null, undefined, 'すべて', todo.length);
+  all.title = '全体を見渡す (新しいキャプチャの行き先は変わりません)';
+  const root = tab('0', null, '直下', count(null));
+  root.title = `振り分けない画像: 保存先 (${basename(S.settings.destDir || '')}) の直下へ\nクリックで直下の画像を表示し、新しいキャプチャもここへ (${HOTKEY}+0)${destNote(dest === null)}`;
+  const nodes = [all, root];
+  groups().forEach((g, i) => {
+    const b = tab(String(i + 1), g.id, g.name, count(g.id));
+    const x = el('span', 'gclose', '×');
+    x.title = '振り分け先を閉じる (フォルダや画像は消えません)';
+    x.onclick = (e) => {
+      e.stopPropagation();
+      removeGroup(g.id);
+    };
+    b.append(x);
+    b.title = `${groupDir(g)}\nクリックでこのテストの画像を表示し、新しいキャプチャもここへ (${HOTKEY}+${i + 1})\n数字キー ${i + 1} で振り分け · ダブルクリックで名前を変更${destNote(dest === g.id)}`;
+    b.ondblclick = () => openGroupPop(b, g.id);
+    nodes.push(b);
+  });
+  $('#groupTabs').replaceChildren(...nodes);
+  $('#btnGroupAdd').disabled = groups().length >= MAX_GROUPS;
+}
+// 直下・振り分け先のタブ: そのテストを表示し、新しいキャプチャの行き先にもする
+function openGroupTab(id) {
+  S.groupFilter = id ?? 'none';
+  save({ activeGroup: id || null });
+  computeView();
+  if ((!S.focus || !S.view.some((f) => f.path === S.focus)) && S.view.length) S.focus = S.anchor = S.view[0].path;
+  render();
+  const g = groupById(id);
+  status(g ? `${g.name}: 新しいキャプチャもここへ入ります (${HOTKEY}+${groupIdx(id) + 1})` : `直下: 新しいキャプチャは保存先の直下へ (${HOTKEY}+0)`);
+}
+// アプリの外でも効く切り替えキーの表記 (Mac は ⌘⌥)
+const IS_MAC = /Mac/.test(navigator.platform);
+const HOTKEY = IS_MAC ? '⌘⌥' : 'Ctrl+Alt';
+function openHelp() {
+  $('#help').hidden = false;
+  $('#help .sheet').scrollTop = 0;
+}
+
+// 画像の振り分け先のしるし (クリックで選ぶメニュー)
+function renderGroupPill(pill, path, held) {
+  if (!groupsOn() || held) {
+    pill.hidden = true;
+    return;
+  }
+  pill.hidden = false;
+  const g = groupById(S.groupOf.get(path));
+  pill.textContent = g ? g.name : '直下';
+  pill.classList.toggle('none', !g);
+  if (g) pill.style.setProperty('--g', groupColor(g));
+  else pill.style.removeProperty('--g');
+  pill.title = g ? `振り分け先: ${g.name} (クリック / 数字キーで変更)` : '保存先の直下へ (クリック / 数字キー 1〜9 で振り分け先を選ぶ)';
+}
+function placeMenu(m, anchor) {
+  const r = anchor.getBoundingClientRect();
+  m.style.left = `${Math.min(r.left, window.innerWidth - m.offsetWidth - 8)}px`;
+  const below = r.bottom + 6 + m.offsetHeight < window.innerHeight - 8;
+  m.style.top = below ? `${r.bottom + 6}px` : `${Math.max(8, r.top - 6 - m.offsetHeight)}px`;
+  m.style.bottom = '';
+  m.style.right = '';
+}
+function openGroupMenu(anchor, path) {
+  // 範囲選択に含まれる画像なら範囲選択すべて、そうでなければその画像
+  const paths = S.marked.has(path) ? S.view.filter((f) => S.marked.has(f.path)).map((f) => f.path) : [path];
+  const m = $('#groupMenu');
+  const cur = S.groupOf.get(path);
+  const item = (label, id, key, color) => {
+    const b = el('button', 'mi row' + (cur === id || (!id && !groupById(cur)) ? ' cur' : ''));
+    b.tabIndex = -1;
+    const dot = el('i', 'gdot');
+    if (color) dot.style.setProperty('--g', color);
+    b.append(dot, el('b', '', label), el('kbd', '', key));
+    b.onclick = () => {
+      m.hidden = true;
+      assignGroup(paths, id);
+    };
+    return b;
+  };
+  m.replaceChildren(
+    el('div', 'mhead', paths.length > 1 ? `${paths.length} 件の振り分け先` : '振り分け先'),
+    ...groups().map((g, i) => item(g.name, g.id, String(i + 1), groupColor(g))),
+    item('直下 (振り分けない)', null, '0')
+  );
+  m.hidden = false;
+  placeMenu(m, anchor);
+}
+
+// 振り分け先の追加 / 名前変更 (サブフォルダ名)
+const INVALID_DIR = /[\\/:*?"<>|\u0000-\u001f]/;
+function groupNameError(name, exceptId) {
+  if (!name) return '名前を入れてください';
+  if (INVALID_DIR.test(name)) return '使えない文字があります (\\ / : * ? " < > |)';
+  if (/[. ]$/.test(name)) return '末尾にピリオドや空白は使えません';
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name)) return 'Windows の予約語は使えません';
+  if (groups().some((g) => g.id !== exceptId && g.name.toLowerCase() === name.toLowerCase())) return '同じ名前の振り分け先があります';
+  return '';
+}
+let groupPopFor = null; // 名前を変える振り分け先の id (追加なら null)
+async function openGroupPop(anchor, editId = null) {
+  if (!S.settings.destDir) return status('先に保存先 (振り分け先を作るフォルダ) を選んでください', 'error');
+  if (!editId && groups().length >= MAX_GROUPS) return status(`振り分け先は ${MAX_GROUPS} 個までです`, 'error');
+  groupPopFor = editId;
+  const pop = $('#groupPop');
+  const input = $('#groupName');
+  const g = groupById(editId);
+  $('#groupPopHead').textContent = g ? '振り分け先の名前を変更' : '振り分け先を追加';
+  $('#groupPopOk').textContent = g ? '変更' : '追加';
+  input.value = g ? g.name : '';
+  $('#groupPopNote').textContent = `${basename(S.settings.destDir)} の中のサブフォルダ (実行したときに作ります)`;
+  $('#groupPopNote').classList.remove('bad');
+  $('#groupSuggest').replaceChildren();
+  pop.hidden = false;
+  placeMenu(pop, anchor);
+  input.focus();
+  input.select();
+  if (g) return;
+  renderGroupSuggest(anchor);
+}
+// 保存先にすでにあるサブフォルダを候補に (件数付き。0 件のフォルダは削除できる)
+async function renderGroupSuggest(anchor) {
+  const pop = $('#groupPop');
+  const dest = S.settings.destDir;
+  const dirs = (await api.listDirs(dest)).filter((d) => !groups().some((x) => x.name.toLowerCase() === d.name.toLowerCase()));
+  if (pop.hidden || groupPopFor) return;
+  const box = $('#groupSuggest');
+  if (!dirs.length) return box.replaceChildren();
+  box.replaceChildren(
+    el('div', 'mhead', 'あるフォルダから選ぶ'),
+    ...dirs.map((d) => {
+      const row = el('div', 'sugrow');
+      const pick = el('button', 'sug');
+      pick.tabIndex = -1;
+      pick.title = `${joinPath(dest, d.name)}\nクリックで振り分け先にする`;
+      pick.append(el('span', 'sname', d.name), el('span', 'scount' + (d.files ? '' : ' zero'), `${d.files} 件`));
+      pick.onclick = () => {
+        $('#groupName').value = d.name;
+        commitGroupPop();
+      };
+      row.append(pick);
+      if (!d.files) {
+        const del = el('button', 'sdel icon');
+        del.tabIndex = -1;
+        del.title = '空のフォルダを削除';
+        del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" /></svg>';
+        del.onclick = async () => {
+          const ok = await api.removeEmptyDir(joinPath(dest, d.name));
+          status(ok ? `空のフォルダ「${d.name}」を削除しました` : `「${d.name}」は空ではないので削除しませんでした`, ok ? 'ok' : 'error');
+          renderGroupSuggest(anchor);
+        };
+        row.append(del);
+      }
+      return row;
+    })
+  );
+  placeMenu(pop, anchor);
+}
+function closeGroupPop() {
+  $('#groupPop').hidden = true;
+  groupPopFor = null;
+}
+function commitGroupPop() {
+  const name = $('#groupName').value.trim();
+  const err = groupNameError(name, groupPopFor);
+  if (err) {
+    $('#groupPopNote').textContent = err;
+    $('#groupPopNote').classList.add('bad');
+    return;
+  }
+  if (groupPopFor) {
+    saveGroups(groups().map((g) => (g.id === groupPopFor ? { ...g, name } : g)));
+    status(`振り分け先の名前を「${name}」にしました`);
+  } else {
+    const used = new Set(groups().map((g) => g.color));
+    let color = 0;
+    while (used.has(color) && color < GROUP_COLORS.length - 1) color++;
+    const g = { id: `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, color };
+    saveGroups([...groups(), g]);
+    // 範囲選択した直下の画像はそのまま入れる (カーソルだけのときは入れない)
+    const t = S.marked.size ? opTargets().filter((f) => !groupById(S.groupOf.get(f.path))) : [];
+    for (const f of t) S.groupOf.set(f.path, g.id);
+    // 追加したテストを開く (表示と新しいキャプチャの行き先)
+    save({ activeGroup: g.id });
+    S.groupFilter = g.id;
+    S.marked = new Set();
+    status(`振り分け先「${name}」を追加しました (数字キー ${groups().length} で振り分け${S.settings.groupHotkeys ? ` · ${HOTKEY}+${groups().length} で新しいキャプチャの行き先に` : ''})`);
+  }
+  closeGroupPop();
+  computeView();
+  render();
+}
+async function removeGroup(id) {
+  const g = groupById(id);
+  if (!g) return;
+  const dir = S.settings.destDir ? groupDir(g) : null;
+  const n = [...S.groupOf.values()].filter((x) => x === id).length;
+  for (const [p, x] of [...S.groupOf]) if (x === id) S.groupOf.delete(p);
+  if (S.settings.activeGroup === id) save({ activeGroup: null });
+  if (S.groupFilter === id) S.groupFilter = null;
+  saveGroups(groups().filter((x) => x.id !== id));
+  computeView();
+  render();
+  // フォルダの中が 0 件なら一緒に削除 (ファイルがあれば残す)
+  const removed = dir ? await api.removeEmptyDir(dir) : false;
+  const back = n ? ` (${n} 件は直下に戻りました)` : '';
+  status(removed ? `振り分け先「${g.name}」を閉じ、空のフォルダも削除しました${back}` : `振り分け先「${g.name}」を閉じました${back}。フォルダは残ります (中が空になったら「＋ 振り分け先」の一覧から削除できます)`);
+}
+function bindGroups() {
+  $('#btnGroupNew').onclick = (e) => openGroupPop(e.currentTarget);
+  $('#btnGroupAdd').onclick = (e) => openGroupPop(e.currentTarget);
+  $('#groupPopOk').onclick = commitGroupPop;
+  $('#groupPopCancel').onclick = closeGroupPop;
+  $('#groupName').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') commitGroupPop();
+    else if (e.key === 'Escape') closeGroupPop();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  $('#groupName').addEventListener('input', () => {
+    $('#groupPopNote').classList.remove('bad');
+    $('#groupPopNote').textContent = groupNameError($('#groupName').value.trim(), groupPopFor) || `${basename(S.settings.destDir || '')} の中のサブフォルダ (実行したときに作ります)`;
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (!e.target.closest('#groupMenu, .gpill')) $('#groupMenu').hidden = true;
+    if (!e.target.closest('#groupPop, #btnGroupAdd, #btnGroupNew, .gtab')) closeGroupPop();
+  });
+  $('#groupHotkeys').onchange = (e) => {
+    save({ groupHotkeys: e.target.checked });
+    syncGroupHotkeys();
+  };
+  api.onGroupActivate((i) => setActiveGroup(i < 0 ? null : groups()[i]?.id ?? null, true));
+}
+
+// ---------- 設定画面 ----------
+function openSettings(open = true) {
+  $('#settings').hidden = !open;
+  if (open) syncSettingsUI();
+}
+function syncSettingsUI() {
+  const s = S.settings;
+  document.querySelectorAll('input[name="theme"]').forEach((r) => (r.checked = r.value === s.theme));
+  document.querySelectorAll('input[name="panelPos"]').forEach((r) => (r.checked = r.value === s.panelPos));
+}
+function bindSettings() {
+  $('#btnSettings').onclick = () => openSettings();
+  $('#btnSettingsClose').onclick = () => openSettings(false);
+  $('#settings').addEventListener('mousedown', (e) => {
+    if (e.target === $('#settings')) openSettings(false); // 外側クリックで閉じる
+  });
+  document.querySelectorAll('input[name="theme"]').forEach((r) => {
+    r.onchange = () => {
+      save({ theme: r.value });
+      api.setTheme(r.value);
+    };
+  });
+  document.querySelectorAll('input[name="panelPos"]').forEach((r) => {
+    r.onchange = () => {
+      save({ panelPos: r.value });
+      applyLayout();
+    };
+  });
+  $('#btnPanelReset').onclick = () => {
+    save({ sideWidth: PANEL_DEFAULT.w, sideHeight: PANEL_DEFAULT.h });
+    applyLayout();
+    status('操作パネルの大きさを元に戻しました');
+  };
+}
+
+// ---------- 操作パネルの配置 (右 / 下) と大きさ ----------
+const panelAtBottom = () => {
+  const pos = S.settings.panelPos;
+  return pos === 'bottom' || (pos === 'auto' && window.innerWidth < AUTO_BOTTOM_BELOW);
+};
+// 一覧側が潰れないように大きさを制限して反映 (persist なら保存)
+function setPanelSize(v, persist = false) {
+  const root = document.documentElement.style;
+  if (panelAtBottom()) {
+    const max = Math.max(200, Math.min(520, window.innerHeight - 360)); // 上のバー・一覧・実行バーの分を残す
+    const h = Math.round(Math.min(max, Math.max(200, Number(v) || PANEL_DEFAULT.h)));
+    root.setProperty('--side-h', `${h}px`);
+    if (persist) save({ sideHeight: h });
+  } else {
+    const max = Math.max(320, Math.min(720, window.innerWidth - 380));
+    const w = Math.round(Math.min(max, Math.max(320, Number(v) || PANEL_DEFAULT.w)));
+    root.setProperty('--side-w', `${w}px`);
+    if (persist) save({ sideWidth: w });
+  }
+}
+function applyLayout() {
+  const bottom = panelAtBottom();
+  const was = document.body.classList.contains('layout-bottom');
+  document.body.classList.toggle('layout-bottom', bottom);
+  // 実行バー: 右配置では一覧の下に浮かせる / 下配置では作業の順 (見る → 決める → 実行) に合わせてパネルの下へ
+  const commit = $('.commit');
+  const home = bottom ? $('main') : $('.items-wrap');
+  if (commit.parentElement !== home) home.append(commit);
+  setPanelSize(bottom ? S.settings.sideHeight : S.settings.sideWidth);
+  toggleRecent(false);
+  if (was !== bottom) requestAnimationFrame(scrollToFocus);
+}
+function bindSplitter() {
+  const sp = $('#splitter');
+  let cur = null;
+  sp.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    sp.classList.add('drag');
+    document.body.classList.add('resizing');
+  });
+  sp.addEventListener('pointermove', (e) => {
+    if (!sp.hasPointerCapture(e.pointerId)) return;
+    const r = $('#side').getBoundingClientRect();
+    cur = panelAtBottom() ? r.bottom - e.clientY : r.right - e.clientX;
+    setPanelSize(cur);
+  });
+  const end = (e) => {
+    if (!sp.classList.contains('drag')) return;
+    if (sp.hasPointerCapture(e.pointerId)) sp.releasePointerCapture(e.pointerId);
+    sp.classList.remove('drag');
+    document.body.classList.remove('resizing');
+    if (cur !== null) setPanelSize(cur, true);
+    cur = null;
+  };
+  sp.addEventListener('pointerup', end);
+  sp.addEventListener('pointercancel', end);
+  sp.addEventListener('dblclick', () => setPanelSize(panelAtBottom() ? PANEL_DEFAULT.h : PANEL_DEFAULT.w, true));
+  // ウィンドウの大きさが変わったら配置 (自動のとき) と大きさの上限を見直す (保存した大きさは変えない)
+  window.addEventListener('resize', debounce(applyLayout, 50));
 }
 
 // ---------- 自動アップデートの表示 ----------
@@ -1633,6 +2213,7 @@ async function pasteFromClipboard() {
     S.ownOutputs.add(p); // 新着扱いの二重処理を避ける
     S.selected.add(p);
   }
+  assignToActive(res.paths);
   S.focus = S.anchor = res.paths[res.paths.length - 1];
   await loadDir();
   scrollToFocus();
@@ -1657,10 +2238,20 @@ function onKey(e) {
   const lk = k.toLowerCase();
 
   if (!$('#help').hidden) {
-    if (k === 'Escape' || k === 'Enter') $('#help').hidden = true;
+    if (k === 'Escape' || k === 'Enter' || k === 'F1') e.preventDefault(), ($('#help').hidden = true);
     return;
   }
+  if (k === 'F1') return e.preventDefault(), openHelp();
+  if (!$('#settings').hidden) {
+    if (k === 'Escape' || (ctrl && k === ',')) {
+      e.preventDefault();
+      openSettings(false);
+    }
+    return; // 設定画面の操作 (Tab・矢印でのラジオ切り替えなど) はそのまま
+  }
+  if (ctrl && k === ',') return e.preventDefault(), openSettings();
   if (!$('#recentMenu').hidden && k === 'Escape') return toggleRecent(false);
+  if (!$('#groupMenu').hidden && k === 'Escape') return ($('#groupMenu').hidden = true);
   if (!$('#viewer').hidden) {
     if (k === 'Escape' || k === ' ') closeViewer();
     else if (k === 'ArrowLeft' || k === 'ArrowUp') viewerStep(-1);
@@ -1669,7 +2260,7 @@ function onKey(e) {
     e.preventDefault();
     return;
   }
-  if (k === 'F5') return e.preventDefault(), loadDir();
+  if (k === 'F5') return e.preventDefault(), reloadAll();
   if (k === 'F2' && e.shiftKey) {
     e.preventDefault();
     $('#pattern').focus();
@@ -1733,6 +2324,15 @@ function onKey(e) {
   }
   if (!ctrl && lk === 'b') return e.preventDefault(), toggleBranch();
   if (!ctrl && lk === 'o') return e.preventDefault(), S.focus && cycleConflict(S.focus);
+  if (!ctrl && !e.altKey && /^[0-9]$/.test(k) && groupsOn()) {
+    e.preventDefault();
+    const t = opTargets();
+    if (!t.length) return;
+    if (k === '0') return assignGroup(t.map((f) => f.path), null);
+    const g = groups()[Number(k) - 1];
+    if (!g) return status(`振り分け先 ${k} はありません (上の「＋ 振り分け先」で追加)`, 'error');
+    return assignGroup(t.map((f) => f.path), g.id);
+  }
   if (k === 'Delete' || k === 'Backspace') return e.preventDefault(), trash();
   if (k === 'Enter' && !t.matches('button')) return e.preventDefault(), toggleTarget();
   if (k === ' ' && !t.matches('button')) return e.preventDefault(), openViewer();
@@ -1774,7 +2374,7 @@ function syncSearchOpts() {
   document.querySelectorAll('.sopt').forEach((b) => b.classList.toggle('on', !!S.settings[b.dataset.opt]));
 }
 function syncFilter() {
-  document.querySelectorAll('#filterBar .chips').forEach((g) => {
+  document.querySelectorAll('#filterBar .chips[data-key]').forEach((g) => {
     const v = S.fconds[g.dataset.key];
     g.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
   });
@@ -1826,11 +2426,13 @@ function syncInputs() {
   syncSearchOpts();
   $('#thumbSize').value = s.thumbSize;
   document.documentElement.style.setProperty('--thumb', `${s.thumbSize}px`);
+  applyLayout();
   $('#pattern').value = s.pattern;
   for (const id of ['start', 'digits', 'subDigits']) $('#' + id).value = s[id];
   document.querySelectorAll('input[name="subSep"]').forEach((r) => (r.checked = r.value === (s.subSep ?? '_')));
   renderAutoStart();
   $('#autoSelectNew').checked = s.autoSelectNew;
+  $('#groupHotkeys').checked = !!s.groupHotkeys;
   document.querySelectorAll('input[name="mode"]').forEach((r) => (r.checked = r.value === s.mode));
   document.querySelectorAll('input[name="view"]').forEach((r) => (r.checked = r.value === s.viewMode));
   renderPaths();
@@ -1850,6 +2452,7 @@ async function init() {
   bindEvents();
   restoreSession();
   if (S.settings.srcDir) await api.watch(S.settings.srcDir);
+  syncGroupHotkeys();
   await loadDir();
   await refreshNextNumber();
   $('#items').focus();

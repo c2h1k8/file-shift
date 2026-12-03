@@ -132,6 +132,11 @@ async function executeOps(ops, mode, opts = {}) {
   }
   const tag = crypto.randomBytes(4).toString('hex');
   const backups = []; // { dst, backup }
+  const created = []; // この処理で新しく作ったフォルダ (元に戻すときに空なら消す)
+  const ensureDir = async (dir) => {
+    const made = await fsp.mkdir(dir, { recursive: true });
+    if (made) created.push(made);
+  };
   const backupOf = async (r, i) => {
     await fsp.mkdir(opts.backupDir, { recursive: true });
     const backup = path.join(opts.backupDir, `${tag}_${i}_${path.basename(r.dst)}`);
@@ -154,7 +159,7 @@ async function executeOps(ops, mode, opts = {}) {
     try {
       for (let i = 0; i < todo.length; i++) {
         const r = todo[i];
-        await fsp.mkdir(path.dirname(r.dst), { recursive: true });
+        await ensureDir(path.dirname(r.dst));
         const backup = r.status === 'overwrite' ? await backupOf(r, i) : undefined;
         await fsp.copyFile(r.src, r.dst, fs.constants.COPYFILE_EXCL);
         done.push({ src: r.src, dst: r.dst, backup });
@@ -162,9 +167,10 @@ async function executeOps(ops, mode, opts = {}) {
     } catch (e) {
       for (const d of done) await fsp.unlink(d.dst).catch(() => {});
       await restoreBackups();
+      await removeEmptyDirs(created);
       return { ok: false, error: e.message, done: [] };
     }
-    return { ok: true, done };
+    return { ok: true, done, created };
   }
 
   // リネーム/移動: 一時名に退避してから最終名へ (A↔B の入れ替えや大文字小文字だけの変更にも対応)
@@ -180,7 +186,7 @@ async function executeOps(ops, mode, opts = {}) {
       if (s.overwrite) s.backup = await backupOf(s, s.i);
     }
     for (const s of staged) {
-      await fsp.mkdir(path.dirname(s.dst), { recursive: true });
+      await ensureDir(path.dirname(s.dst));
       await moveFile(s.tmp, s.dst);
       s.moved = true;
     }
@@ -204,9 +210,66 @@ async function executeOps(ops, mode, opts = {}) {
       }
     }
     await restoreBackups();
+    await removeEmptyDirs(created);
     return { ok: false, error: e.message, done: [] };
   }
-  return { ok: true, done: staged.map(({ src, dst, backup }) => ({ src, dst, backup })) };
+  return { ok: true, done: staged.map(({ src, dst, backup }) => ({ src, dst, backup })), created };
+}
+
+// 作ったフォルダを、中が空のときだけ消す (中にファイルがあれば残す。深い方から)
+async function removeEmptyDirs(dirs = []) {
+  const all = new Set();
+  for (const top of dirs) {
+    // mkdir が返すのは最初に作った (一番浅い) フォルダ。その下に作ったフォルダも対象にする
+    all.add(path.resolve(top));
+  }
+  const sorted = [...all].sort((a, b) => b.length - a.length);
+  for (const d of sorted) {
+    try {
+      await removeEmptyTree(d);
+    } catch {
+      /* 中身がある・消せないものは残す */
+    }
+  }
+}
+async function removeEmptyTree(dir) {
+  const ents = await fsp.readdir(dir, { withFileTypes: true });
+  for (const e of ents) {
+    if (!e.isDirectory()) throw new Error('not empty');
+    await removeEmptyTree(path.join(dir, e.name));
+  }
+  await fsp.rmdir(dir);
+}
+
+// dir の直下のフォルダ (振り分け先の候補) と、中のファイル数 (サブフォルダの中も数える)
+async function listDirs(dir) {
+  let ents;
+  try {
+    ents = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const countFiles = async (d, depth = 0) => {
+    let n = 0;
+    for (const e of await fsp.readdir(d, { withFileTypes: true }).catch(() => [])) {
+      if (e.isDirectory()) n += depth < 4 ? await countFiles(path.join(d, e.name), depth + 1) : 1;
+      else n++;
+    }
+    return n;
+  };
+  const dirs = ents.filter((e) => e.isDirectory() && !e.name.startsWith('.'));
+  const out = await Promise.all(dirs.map(async (e) => ({ name: e.name, files: await countFiles(path.join(dir, e.name)) })));
+  return out.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }));
+}
+
+// 空のフォルダを消す (中にファイルがあれば消さずに false)
+async function removeEmptyDir(dir) {
+  try {
+    await removeEmptyTree(dir);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function duplicateFiles(paths) {
@@ -312,4 +375,7 @@ module.exports = {
   patternToRegex,
   maxNumber,
   exists,
+  listDirs,
+  removeEmptyDirs,
+  removeEmptyDir,
 };
