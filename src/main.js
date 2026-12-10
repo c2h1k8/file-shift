@@ -6,6 +6,16 @@ const path = require('path');
 const { pathToFileURL, fileURLToPath } = require('url');
 const ops = require('./fileops');
 
+// 多重起動防止: 2 つ目以降は既存のウィンドウを前面に出して即終了
+const primary = app.requestSingleInstanceLock();
+if (!primary) app.exit(0);
+app.on('second-instance', () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
+
 let win = null;
 let watcher = null;
 let watchTimer = null;
@@ -176,6 +186,7 @@ ipcMain.handle('update:open', (_e, url) => {
 });
 
 app.whenReady().then(() => {
+  if (!primary) return;
   loadSettings();
   nativeTheme.themeSource = THEMES.includes(settings.theme) ? settings.theme : 'system';
   // Alt キーで隠しメニューが出ないようにメニューは無し (Mac で開発するときだけ入力欄のコピペ用に編集メニュー)
