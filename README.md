@@ -15,8 +15,9 @@ npm start
 `.github/workflows/build-windows.yml`:
 
 - **PR**: テストのみ (Ubuntu で高速に)
-- **main へのマージ**: テスト → バージョンを上げて Windows でビルド → GitHub Releases に公開
-  - バージョンはマージした PR のラベルで決まります: なし = パッチ +1 / `release:minor` / `release:major` / `release:skip` (公開しない)
+- **main へのマージ**: テスト → `release:*` ラベルがあれば、バージョンを上げて Windows でビルド → GitHub Releases に公開
+  - バージョンはマージした PR のラベルで決まります: なし = 公開しない / `release:patch` / `release:minor` / `release:major`
+  - 付け忘れたときは、マージ後の PR にラベルを付けて、Actions の画面でその実行を「Re-run all jobs」すると公開されます
   - README などドキュメントだけの変更ではビルドしません
 - node_modules・Electron・ビルドツールはキャッシュされ、2 回目以降は速くなります
 

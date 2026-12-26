@@ -1,13 +1,15 @@
 name: Build Windows
 
-# PR: テストのみ / main へのマージ: テスト → バージョンを上げて GitHub Releases に公開
+# PR: テストのみ / main へのマージ: テスト → release:* ラベルがあればバージョンを上げて GitHub Releases に公開
 # (アプリは起動時に Releases を見て自動アップデートする)
 #
 # バージョンの上げ方 (マージした PR のラベル):
-#   なし           → パッチ +1  (1.0.3 → 1.0.4)
+#   なし           → リリースしない (付け忘れで公開されないように)
+#   release:patch → パッチ +1  (1.0.3 → 1.0.4)
 #   release:minor → マイナー +1 (1.0.3 → 1.1.0)
 #   release:major → メジャー +1 (1.0.3 → 2.0.0)
-#   release:skip  → リリースしない
+#   release:skip  → リリースしない (ほかのラベルより優先)
+# 付け忘れたときは、マージ後の PR にラベルを付けて、この実行を Re-run all jobs すれば公開される
 on:
   push:
     branches: [main]
@@ -63,8 +65,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].labels[].name' 2>/dev/null || true)
-          if grep -qx 'release:skip' <<<"$labels"; then echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # 取得に失敗したらここで止まる (ラベルなしと区別する)
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].labels[]?.name')
+          skip() {
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "### リリースしていません" >> "$GITHUB_STEP_SUMMARY"
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=リリースしていません::$1"
+            exit 0
+          }
+          if grep -qx 'release:skip' <<<"$labels"; then skip 'release:skip ラベルが付いています。'; fi
+          if ! grep -qxE 'release:(patch|minor|major)' <<<"$labels"; then
+            skip 'release:patch / release:minor / release:major のラベルがありません。公開するには、マージした PR にラベルを付けて、この実行を Re-run all jobs してください。'
+          fi
           last=$(git tag --list 'v*' --sort=-v:refname | head -n1)
           if [ -z "$last" ]; then
             next=$(node -p "require('./package.json').version")   # 最初のリリース
