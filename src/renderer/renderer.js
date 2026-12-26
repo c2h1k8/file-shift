@@ -2135,7 +2135,7 @@ function assignGroup(paths, id) {
 function setActiveGroup(id, fromKey = false) {
   if (id && !groupById(id)) return;
   save({ activeGroup: id || null });
-  // 個別のテストを見ているときは、表示もそのテストへ (すべて を見ているときはそのまま)
+  // 個別の振り分け先を見ているときは、表示もその振り分け先へ (すべて を見ているときはそのまま)
   if (S.groupFilter !== null) {
     S.groupFilter = id || 'none';
     computeView();
@@ -2161,7 +2161,7 @@ async function syncGroupHotkeys() {
   if (res?.failed?.length) status(`${res.failed.join(', ')} はほかのアプリが使っているため登録できませんでした`, 'error');
 }
 
-// 上のタブ = 今作業しているテスト: [すべて] [0 直下] [1 TC-011] [2 TC-012] …
+// 上のタブ = 今作業している振り分け先: [すべて] [0 直下] [1 TC-011] [2 TC-012] …
 //   直下・振り分け先のタブを押す → その画像だけを表示し、新しいキャプチャもそこへ
 //   すべて → 全体を見渡す (新しいキャプチャの行き先は変えない。行き先のタブに点を付けて示す)
 //   画像をタブへドロップするとそこへ振り分け
@@ -2220,14 +2220,14 @@ function renderGroups() {
       removeGroup(g.id);
     };
     b.append(x);
-    b.title = `${groupDir(g)}\nクリックでこのテストの画像を表示し、新しいキャプチャもここへ (${HOTKEY}+${i + 1})\n数字キー ${i + 1} で振り分け · ダブルクリックで名前を変更${destNote(dest === g.id)}`;
+    b.title = `${groupDir(g)}\nクリックでこの振り分け先の画像を表示し、新しいキャプチャの移動先もここに (${HOTKEY}+${i + 1})\n数字キー ${i + 1} で振り分け · ダブルクリックで名前を変更${destNote(dest === g.id)}`;
     b.ondblclick = () => openGroupPop(b, g.id);
     nodes.push(b);
   });
   $('#groupTabs').replaceChildren(...nodes);
   $('#btnGroupAdd').disabled = groups().length >= MAX_GROUPS;
 }
-// 直下・振り分け先のタブ: そのテストを表示し、新しいキャプチャの行き先にもする
+// 直下・振り分け先のタブ: その画像を表示し、新しいキャプチャの行き先にもする
 function openGroupTab(id) {
   S.groupFilter = id ?? 'none';
   save({ activeGroup: id || null });
@@ -2410,7 +2410,7 @@ function commitGroupPop() {
     // 範囲選択した直下の画像はそのまま入れる (カーソルだけのときは入れない)
     const t = S.marked.size ? opTargets().filter((f) => !groupById(S.groupOf.get(f.path))) : [];
     for (const f of t) S.groupOf.set(f.path, g.id);
-    // 追加したテストを開く (表示と新しいキャプチャの行き先)
+    // 追加した振り分け先を開く (表示と新しいキャプチャの行き先)
     save({ activeGroup: g.id });
     S.groupFilter = g.id;
     S.marked = new Set();
