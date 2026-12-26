@@ -21,7 +21,7 @@ const DEFAULTS = {
   searchRegex: false,
   searchCase: false,
   searchWord: false,
-  conflict: 'stop', // 同名ファイルがあるとき: stop 止める / overwrite 上書き / free 空き番号で保存
+  conflict: 'stop', // 同名ファイルがあるとき: stop 止める / overwrite 上書き / free 空き番号で保存 / insert 挿入 (既存をずらす)
   holds: [],
   sideWidth: 400, // 操作パネルの幅 (右に置くとき)
   sideHeight: 280, // 操作パネルの高さ (下に置くとき)
@@ -53,10 +53,13 @@ const S = {
   conflictOv: new Map(), // path -> その画像だけの同名時の扱い
   subPins: new Map(), // path -> 指定した枝番
   branches: new Set(), // 枝番にする画像 (直前の画像の番号に _01, _02… を付ける)
+  subGroups: new Map(), // path -> まとめて枝番にした組 (組ごとに新しい番号の _01 から)
   subNext: new Map(), // 番号ごとの枝番の開始値 (保存先の続き)
   groupOf: new Map(), // path -> 振り分け先の id
   groupFilter: null, // タブの絞り込み: null すべて / 'none' 未振り分け / 振り分け先の id
   groupNext: new Map(), // 振り分け先ごとの番号の開始値 (そのフォルダの続き)
+  numbered: new Map(), // フォルダごとの番号付きの画像 (番号をずらすときに使う)
+  shifts: [], // 実行時に先にずらす保存先のファイル { src, dstDir, dstName }
   counterStack: [], // 実行前の番号 (元に戻す用)
   plan: [],
   autoCount: 0,
@@ -159,6 +162,7 @@ async function loadDir({ detectNew = false } = {}) {
   for (const p of [...S.marked]) if (!S.knownPaths.has(p)) S.marked.delete(p);
   for (const p of [...S.overrides.keys()]) if (!S.knownPaths.has(p)) S.overrides.delete(p);
   for (const p of [...S.branches]) if (!S.knownPaths.has(p)) S.branches.delete(p);
+  for (const p of [...S.subGroups.keys()]) if (!S.knownPaths.has(p)) S.subGroups.delete(p);
   for (const p of [...S.pins.keys()]) if (!S.knownPaths.has(p)) S.pins.delete(p);
   for (const p of [...S.subPins.keys()]) if (!S.knownPaths.has(p)) S.subPins.delete(p);
   for (const p of [...S.groupOf.keys()]) if (!S.knownPaths.has(p)) S.groupOf.delete(p);
@@ -283,12 +287,16 @@ const fileByPath = (p) => S.files.find((f) => f.path === p);
 // ---------- 計画 (新しい名前) ----------
 const isBad = (st) => st && !['ok', 'same', 'pending', 'overwrite', 'free'].includes(st);
 const runnable = (st) => st === 'ok' || st === 'overwrite' || st === 'free';
-const CONFLICT_LABEL = { stop: '止める', overwrite: '上書き', free: '空き番号' };
+const CONFLICT_LABEL = { stop: '止める', overwrite: '上書き', free: '空き番号', insert: '挿入' };
 const policyOf = (path) => S.conflictOv.get(path) || S.settings.conflict || 'stop';
+function setConflict(v) {
+  save({ conflict: v });
+  document.querySelectorAll('input[name="conflict"]').forEach((r) => (r.checked = r.value === v));
+}
 const toIo = (p) => ({ src: p.src, dstDir: p.dstDir, dstName: p.name, overwrite: policyOf(p.src) === 'overwrite' });
-// O キー / 「同名」チップ: その画像だけ 止める → 上書き → 空き番号 を切り替え
+// O キー / 「同名」チップ: その画像だけ 止める → 上書き → 空き番号 → 挿入 を切り替え
 function cycleConflict(path) {
-  const order = ['stop', 'overwrite', 'free'];
+  const order = ['stop', 'overwrite', 'free', 'insert'];
   const next = order[(order.indexOf(policyOf(path)) + 1) % order.length];
   if (next === (S.settings.conflict || 'stop')) S.conflictOv.delete(path);
   else S.conflictOv.set(path, next);
@@ -302,13 +310,15 @@ function planFiles() {
 }
 
 function computePlan() {
+  S.shifts = [];
+  S.shiftWaiting = false;
   const { mode, destDir } = S.settings;
   const files = planFiles();
-  if (!groupsOn()) S.plan = planSequence(files, mode === 'rename' ? null : destDir, num('start'));
+  if (!groupsOn()) S.plan = planSequence(files, mode === 'rename' ? null : destDir, num('start'), null, !!S.settings.autoNext);
   else {
     // 振り分けていない画像は保存先の直下 (開始番号から)、振り分け先はそれぞれのフォルダの続きから
     const root = files.filter((f) => !groupOfFile(f.path));
-    S.plan = root.length ? planSequence(root, destDir, num('start')) : [];
+    S.plan = root.length ? planSequence(root, destDir, num('start'), null, !!S.settings.autoNext) : [];
     for (const g of groups()) {
       const gf = files.filter((f) => S.groupOf.get(f.path) === g.id);
       if (gf.length) S.plan.push(...planSequence(gf, groupDir(g), groupStart(g), g));
@@ -322,53 +332,25 @@ function computePlan() {
 }
 
 // 1 つの保存先への並びに番号・枝番を振る。dir が null なら名前変更 (元の場所のまま)
-function planSequence(files, dir, start, group = null) {
+// autoStart: 開始番号が「保存先の続き」か (挿入で既存がずれたら、その分だけ後ろから始める)
+function planSequence(files, dir, start, group = null, autoStart = true) {
   const numbered = hasN();
   const ndir = dir ?? S.settings.srcDir; // 番号・枝番の続きを調べるフォルダ
-  // 番号を指定した (枝番でない) 画像の番号は自動採番で使わない
-  const reserved = new Set(
-    files.filter((f) => numbered && !S.overrides.has(f.path) && S.pins.has(f.path) && !S.branches.has(f.path)).map((f) => S.pins.get(f.path))
-  );
-  let nextN = start;
-  const takeN = () => {
-    while (reserved.has(nextN)) nextN++;
-    return nextN++;
-  };
-  const subUsed = new Map(); // 番号 -> 最後に使った枝番
-  const nextSub = (n) => {
-    const v = (subUsed.has(n) ? subUsed.get(n) : subStart(n, ndir) - 1) + 1;
-    subUsed.set(n, v);
-    return v;
-  };
-  let curN = null; // 直前の画像の番号
+  const items = files.map((f) => ({
+    custom: S.overrides.has(f.path),
+    pin: S.pins.get(f.path) ?? null,
+    branch: S.branches.has(f.path),
+    subPin: S.subPins.get(f.path) ?? null,
+    group: S.subGroups.get(f.path) ?? null,
+    insert: policyOf(f.path) === 'insert',
+  }));
+  const assign = (from) => assignNumbers(items, { start: from, numbered, subStart: (n) => subStart(n, ndir) });
+  const ins = numbered && ndir ? planInsert(files, ndir, assign(autoStart ? 1e9 : start), autoStart) : null;
+  const nums = assign(autoStart && ins ? start + ins.grow : start);
   return files.map((f, i) => {
     const custom = S.overrides.has(f.path);
-    const pin = numbered && S.pins.has(f.path) ? S.pins.get(f.path) : null;
-    let stem;
-    let n = null;
-    let s = null;
-    let branch = false;
-    let cont = false;
-    if (custom) stem = S.overrides.get(f.path);
-    else {
-      if (numbered && S.branches.has(f.path)) {
-        // 枝番: 指定番号 > 直前の画像の番号 > 既存の最後の番号 (開始番号 - 1)
-        const base = pin ?? curN ?? (start > 1 ? start - 1 : null);
-        if (base !== null) {
-          branch = true;
-          cont = pin === null && curN === null;
-          n = base;
-          if (S.subPins.has(f.path)) {
-            // 指定した枝番。後ろの自動の枝番はその続きから
-            s = S.subPins.get(f.path);
-            subUsed.set(n, Math.max(subUsed.has(n) ? subUsed.get(n) : subStart(n, ndir) - 1, s));
-          } else s = nextSub(n);
-        }
-      }
-      if (!branch) n = pin ?? takeN();
-      curN = n;
-      stem = applyPattern(pattern(), n, s, f);
-    }
+    const { n, s, branch, cont, auto, inserted } = nums[i];
+    const stem = custom ? S.overrides.get(f.path) : applyPattern(pattern(), n, s, f);
     return {
       src: f.path,
       file: f,
@@ -379,7 +361,10 @@ function planSequence(files, dir, start, group = null) {
       s,
       branch,
       cont,
-      pinned: pin !== null,
+      inserted: inserted && !!ins && ins.hit.has(n), // 既存の番号に割り込む
+      // 挿入でずれる番号を別の画像が指している (元の番号か、ずれた後の番号か決められない)
+      mixed: !!ins && n !== null && !ins.numbers.has(n) && ins.moved.has(n),
+      autoN: auto, // 自動採番で新しく使った番号
       seq: i + 1, // この保存先の中で何番目に処理するか (チェックの丸に出す)
       group: group ? group.id : null,
       numDir: ndir,
@@ -388,6 +373,49 @@ function planSequence(files, dir, start, group = null) {
       message: '',
     };
   });
+}
+
+// 挿入する番号から、保存先のファイルをどうずらすかを決める。ずらす必要が無ければ null
+function planInsert(files, dir, nums, autoStart) {
+  const numbers = new Set(nums.filter((r) => r.inserted && !(autoStart && r.auto)).map((r) => r.n));
+  if (!numbers.size) return null;
+  const all = S.numbered.get(numberedKey(dir));
+  if (!all) {
+    S.shiftWaiting = true; // 読み込めたら計算し直す
+    fetchNumbered(dir);
+    return null;
+  }
+  // これから名前が変わる画像自身は数えない
+  const own = new Set(files.map((f) => f.path.toLowerCase()));
+  const existing = all.filter((x) => !own.has(joinPath(dir, x.name).toLowerCase()));
+  const ns = existing.map((x) => x.n);
+  const map = insertShift(ns, numbers);
+  if (!map.size) return null;
+  S.shifts.push(...shiftOps(dir, existing, map));
+  const top = Math.max(...ns);
+  return { numbers, hit: new Set(ns.length ? [...numbers].filter((n) => n <= (map.get(top) ?? top)) : []), moved: new Set(map.values()), grow: (map.get(top) ?? top) - top };
+}
+const shiftOps = (dir, list, map) =>
+  list.filter((x) => map.has(x.n)).map((x) => ({ src: joinPath(dir, x.name), dstDir: dir, dstName: renumber(x, map.get(x.n)), n: x.n, to: map.get(x.n) }));
+
+const numberedKey = (dir) => `${dir}|${pattern()}|${S.settings.digits}|${S.settings.subDigits}|${S.settings.subSep}`;
+const numberedFetching = new Set();
+async function fetchNumbered(dir) {
+  const k = numberedKey(dir);
+  if (numberedFetching.has(k)) return;
+  numberedFetching.add(k);
+  try {
+    const { digits, subDigits, subSep } = S.settings;
+    S.numbered.set(k, await api.numbered(dir, patternWithS(), { digits, subDigits, subSep: subSep ?? '_' }));
+  } finally {
+    numberedFetching.delete(k);
+  }
+  render();
+}
+// 保存先の中身が変わったかもしれないとき: 覚えている番号を捨てて読み直す
+function clearDirCache() {
+  S.subNext.clear();
+  S.numbered.clear();
 }
 
 const numberDir = () => (S.settings.mode === 'rename' ? S.settings.srcDir : S.settings.destDir);
@@ -475,6 +503,7 @@ const saveSessionSoon = debounce(() => {
       pins: [...S.pins],
       subPins: [...S.subPins],
       branches: [...S.branches],
+      subGroups: [...S.subGroups],
       overrides: [...S.overrides],
       conflictOv: [...S.conflictOv],
       groupOf: [...S.groupOf],
@@ -494,6 +523,7 @@ function restoreSession() {
   S.pins = new Map(ss.pins || []);
   S.subPins = new Map(ss.subPins || []);
   S.branches = new Set(ss.branches || []);
+  S.subGroups = new Map(ss.subGroups || []);
   S.overrides = new Map(ss.overrides || []);
   S.conflictOv = new Map(ss.conflictOv || []);
   S.groupOf = new Map((ss.groupOf || []).filter(([, id]) => groupById(id)));
@@ -517,6 +547,7 @@ function render() {
   renderPreview();
   renderNaming();
   renderPlan();
+  renderKeyHint();
   checkPlan();
   const selectable = S.view.filter((f) => !S.holds.has(f.path)).length;
   $('#selCount').textContent = `チェック ${S.plan.length} / ${selectable}`;
@@ -540,6 +571,7 @@ function toggleBranchOf(path) {
   if (on) S.branches.add(path);
   else {
     S.branches.delete(path);
+    S.subGroups.delete(path);
     S.subPins.delete(path);
   }
   render();
@@ -561,13 +593,61 @@ function makeCard(f) {
     '<button class="cfbtn" tabindex="-1" hidden></button>' +
     '<button class="brbtn" tabindex="-1" title="枝番にする: 直前の画像の番号に _01, _02… を付ける (B)">枝番</button></div>' +
     '<div class="name"></div>' +
+    '<button class="edbtn" tabindex="-1" title="番号・枝番を入力 (N / Shift+B)">番号…</button>' +
+    // N / Shift+B / F2 で開く入力欄 (元の名前の行に重ねる)
+    '<div class="cedit"><div class="rnew"><input tabindex="-1" spellcheck="false" autocomplete="off" aria-label="新しい名前"></div>' +
+    '<label class="rpin"><span>番号</span><input class="num" tabindex="-1" inputmode="numeric" autocomplete="off" spellcheck="false"></label>' +
+    '<label class="rbr"><span>枝番</span><input class="num subpin" tabindex="-1" inputmode="numeric" autocomplete="off" spellcheck="false"></label></div>' +
     '<button class="incbtn" tabindex="-1"></button>' +
     '<button class="gpill" tabindex="-1" hidden></button>';
+  bindFields(c, f);
+  c.querySelector('.edbtn').addEventListener('click', () => focusRowInput(f.path, 'pin'));
   c.querySelector('.gpill').addEventListener('click', (e) => openGroupMenu(e.currentTarget, f.path));
   c.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   c.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   c.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
   return c;
+}
+// 番号・枝番・新しい名前の入力欄 (一覧の行とサムネイルのカードで共通)
+function bindFields(node, f) {
+  const onFocus = () => {
+    S.focus = f.path;
+    renderPreview();
+    markFocus();
+  };
+  const input = node.querySelector('.rnew input');
+  input.addEventListener('input', () => {
+    const v = input.value;
+    if (v === '') S.overrides.delete(f.path);
+    else {
+      S.overrides.set(f.path, v);
+      S.selected.add(f.path);
+    }
+    render();
+  });
+  const pinInput = node.querySelector('.rpin input');
+  numericInput(pinInput, { min: 0, max: 99999, allowEmpty: true });
+  pinInput.addEventListener('input', () => setPin(f.path, pinInput.value));
+  const subInput = node.querySelector('.subpin');
+  numericInput(subInput, { min: 0, max: 9999, allowEmpty: true });
+  subInput.addEventListener('input', () => setSubPin(f.path, subInput.value));
+  for (const x of [input, pinInput, subInput]) x.addEventListener('focus', onFocus);
+}
+function syncFields(node, f, p, held) {
+  const pinIn = node.querySelector('.rpin input');
+  if (document.activeElement !== pinIn) pinIn.value = S.pins.has(f.path) ? S.pins.get(f.path) : '';
+  pinIn.placeholder = p && p.n !== null && !S.pins.has(f.path) ? pad(p.n, S.settings.digits) : '';
+  pinIn.classList.toggle('pinned', S.pins.has(f.path));
+  const subIn = node.querySelector('.subpin');
+  if (document.activeElement !== subIn) subIn.value = S.subPins.has(f.path) ? S.subPins.get(f.path) : '';
+  subIn.placeholder = p && p.branch && !S.subPins.has(f.path) ? pad(p.s, S.settings.subDigits) : '';
+  subIn.classList.toggle('pinned', S.subPins.has(f.path));
+  const input = node.querySelector('.rnew input');
+  const custom = S.overrides.has(f.path);
+  if (document.activeElement !== input) input.value = custom ? S.overrides.get(f.path) : p ? p.stem : '';
+  input.placeholder = held ? '除外' : '—';
+  input.className = custom ? 'custom' : 'auto';
+  input.classList.toggle('bad', !!p && isBad(p.status));
 }
 function makeRow(f) {
   const r = el('div', 'row');
@@ -582,41 +662,11 @@ function makeRow(f) {
     '<div class="rnew"><input tabindex="-1" spellcheck="false" autocomplete="off"><span class="ext"></span><button class="cfbtn" tabindex="-1" hidden></button></div>' +
     '<button class="rreset" tabindex="-1" title="自動の名前に戻す" hidden>↺</button>' +
     '<div class="rmsg" hidden></div>';
-  const input = r.querySelector('.rnew input');
-  input.addEventListener('focus', () => {
-    S.focus = f.path;
-    renderPreview();
-    markFocus();
-  });
-  input.addEventListener('input', () => {
-    const v = input.value;
-    if (v === '') S.overrides.delete(f.path);
-    else {
-      S.overrides.set(f.path, v);
-      S.selected.add(f.path);
-    }
-    render();
-  });
+  bindFields(r, f);
   r.querySelector('.brbtn').addEventListener('click', () => toggleBranchOf(f.path));
   r.querySelector('.cfbtn').addEventListener('click', () => cycleConflict(f.path));
   r.querySelector('.incbtn').addEventListener('click', () => toggleIncluded(f.path));
   r.querySelector('.gpill').addEventListener('click', (e) => openGroupMenu(e.currentTarget, f.path));
-  const pinInput = r.querySelector('.rpin input');
-  numericInput(pinInput, { min: 0, max: 99999, allowEmpty: true });
-  pinInput.addEventListener('focus', () => {
-    S.focus = f.path;
-    renderPreview();
-    markFocus();
-  });
-  pinInput.addEventListener('input', () => setPin(f.path, pinInput.value));
-  const subInput = r.querySelector('.subpin');
-  numericInput(subInput, { min: 0, max: 9999, allowEmpty: true });
-  subInput.addEventListener('focus', () => {
-    S.focus = f.path;
-    renderPreview();
-    markFocus();
-  });
-  subInput.addEventListener('input', () => setSubPin(f.path, subInput.value));
   r.querySelector('.rreset').addEventListener('click', () => {
     S.overrides.delete(f.path);
     render();
@@ -641,7 +691,9 @@ function renderItems() {
   if (list) {
     if (!listHead) {
       listHead = el('div', 'lhead');
-      listHead.append(el('div', '', '#'), el('div', '', '画像'), el('div', '', '現在の名前'), el('div', '', '番号'), el('div', '', '枝番'), el('div', '', '新しい名前 (入力で個別指定)'), el('div'));
+      const newHead = el('div', '', '新しい名前');
+      newHead.append(el('span', 'lhint', ' (入力で個別指定)'));
+      listHead.append(el('div', '', '#'), el('div', '', '画像'), el('div', '', '現在の名前'), el('div', '', '番号'), el('div', '', '枝番'), newHead, el('div'));
     }
     nodes.push(listHead);
   }
@@ -656,20 +708,8 @@ function renderItems() {
       node.querySelector('.rname div').textContent = f.name;
       node.querySelector('.rmeta .m').textContent = `${new Date(f.mtimeMs).toLocaleString()} · ${fmtSize(f.size)}`;
       node.querySelector('.rmeta .held-tag').hidden = !held;
-      const pinIn = node.querySelector('.rpin input');
-      if (document.activeElement !== pinIn) pinIn.value = S.pins.has(f.path) ? S.pins.get(f.path) : '';
-      pinIn.placeholder = p && p.n !== null && !p.pinned ? pad(p.n, S.settings.digits) : '';
-      pinIn.classList.toggle('pinned', S.pins.has(f.path));
-      const subIn = node.querySelector('.subpin');
-      if (document.activeElement !== subIn) subIn.value = S.subPins.has(f.path) ? S.subPins.get(f.path) : '';
-      subIn.placeholder = p && p.branch && !S.subPins.has(f.path) ? pad(p.s, S.settings.subDigits) : '';
-      subIn.classList.toggle('pinned', S.subPins.has(f.path));
-      const input = node.querySelector('.rnew input');
+      syncFields(node, f, p, held);
       const custom = S.overrides.has(f.path);
-      if (document.activeElement !== input) input.value = custom ? S.overrides.get(f.path) : p ? p.stem : '';
-      input.placeholder = held ? '除外' : '—';
-      input.className = custom ? 'custom' : 'auto';
-      input.classList.toggle('bad', !!p && isBad(p.status));
       const ext = node.querySelector('.ext');
       ext.textContent = p || custom ? f.ext : '';
       ext.classList.toggle('ow', !!p && p.status === 'overwrite');
@@ -682,6 +722,8 @@ function renderItems() {
       setImg(node, f);
       node.querySelector('.name').textContent = f.name;
       node.title = `${f.name}\n${new Date(f.mtimeMs).toLocaleString()}  ${fmtSize(f.size)}`;
+      syncFields(node, f, p, held);
+      if (node.classList.contains('editing') && !node.querySelector('.cedit').contains(document.activeElement)) closeCardEdit(node);
       const nn = node.querySelector('.newname');
       nn.textContent = p ? p.name : '';
       nn.classList.toggle('bad', !!p && isBad(p.status));
@@ -717,10 +759,10 @@ function renderItems() {
     cf.hidden = !(p && p.conflict);
     if (!cf.hidden) {
       const pol = policyOf(f.path);
-      cf.textContent = { stop: '同名あり', overwrite: '上書き', free: '空き番号' }[pol];
+      cf.textContent = { stop: '同名あり', overwrite: '上書き', free: '空き番号', insert: '挿入' }[pol];
       cf.dataset.pol = pol;
       cf.classList.toggle('own', S.conflictOv.has(f.path));
-      cf.title = `${p.freedFrom || p.name} が既にあります。クリック / O キーで 止める → 上書き → 空き番号 を切り替え`;
+      cf.title = `${p.freedFrom || p.name} が既にあります。クリック / O キーで 止める → 上書き → 空き番号 → 挿入 を切り替え`;
     }
     nodes.push(node);
   }
@@ -728,10 +770,30 @@ function renderItems() {
   const cur = box.children;
   const same = cur.length === nodes.length && nodes.every((n, i) => cur[i] === n);
   if (!same) box.replaceChildren(...nodes);
+  if (S.settings.viewMode === 'list') fitNewNameColumn(box);
   markFocus();
   for (const k of cardCache.keys()) if (!S.knownPaths.has(k)) cardCache.delete(k);
   for (const k of rowCache.keys()) if (!S.knownPaths.has(k)) rowCache.delete(k);
   $('#empty').hidden = S.view.length > 0;
+}
+// 一覧が狭いときの「新しい名前」の列幅: いちばん長い名前が収まる幅 (入りきらなければ CSS 側で縮む)
+const measureCtx = document.createElement('canvas').getContext('2d');
+function fitNewNameColumn(box) {
+  const first = box.querySelector('.row .rnew input');
+  if (!first) return;
+  const cs = getComputedStyle(first);
+  measureCtx.font = `600 ${cs.fontSize} ${cs.fontFamily}`;
+  let max = 0;
+  for (const row of box.querySelectorAll('.row')) {
+    const cf = row.querySelector('.cfbtn');
+    const w =
+      measureCtx.measureText(row.querySelector('.rnew input').value + row.querySelector('.ext').textContent).width +
+      (row.classList.contains('branch-active') ? 12 : 0) + // ↳
+      (cf.hidden ? 0 : 74) +
+      (row.querySelector('.rreset').hidden ? 0 : 26);
+    if (w > max) max = w;
+  }
+  box.style.setProperty('--new-w', `${Math.ceil(max) + 34}px`); // 34: 欄と拡張子の余白
 }
 function markFocus() {
   for (const n of $('#items').querySelectorAll('.focus')) n.classList.remove('focus');
@@ -762,6 +824,8 @@ function renderPreview() {
   $('#btnHold').textContent = allHeld ? '対象に戻す' : '除外';
 
   $('#btnHold').classList.toggle('on', allHeld);
+  $('#btnSubGroup').disabled = !targets.length || !hasN();
+  $('#btnSubGroup').classList.toggle('on', sameSubGroup(targets));
   info.replaceChildren();
   if (!f) {
     img.removeAttribute('src');
@@ -782,6 +846,7 @@ function renderNaming() {
   const ag = grouped && groupById(S.settings.activeGroup);
   const startN = ag ? groupStart(ag) : num('start');
   $('#counterN').classList.toggle('dim', !hasN());
+  $('#btnShift').disabled = !hasN() || !numberDir();
   $('#counterS').classList.toggle('dim', !hasN());
   // 枝番の付き方の例 (名前に {s} が無ければ末尾に付く)
   const ex = $('#subExample');
@@ -812,8 +877,8 @@ function renderPlan() {
   const heldNote = heldN ? ` · 除外 ${heldN} 件` : '';
   const ow = S.plan.filter((p) => p.status === 'overwrite').length;
   const fr = S.plan.filter((p) => p.status === 'free').length;
-  const owNote = (ow ? ` · ${ow} 件は上書き` : '') + (fr ? ` · ${fr} 件は空き番号で保存` : '');
-  msg.className = ow ? 'warn' : '';
+  const owNote = (ow ? ` · ${ow} 件は上書き` : '') + (fr ? ` · ${fr} 件は空き番号で保存` : '') + shiftNote();
+  msg.className = ow || S.shifts.length ? 'warn' : '';
   msg.title = '';
   if (!S.plan.length) msg.textContent = 'チェックした画像がありません (全選択: Ctrl+A)';
   else if (mode !== 'rename' && !S.settings.destDir) {
@@ -855,6 +920,14 @@ function renderPlan() {
   if (!msg.title) msg.title = msg.textContent;
 }
 
+// 例: 保存先の 3 件の番号をずらします (003→005 から)
+function shiftNote() {
+  if (!S.shifts.length) return '';
+  const first = S.shifts.reduce((a, b) => (b.n < a.n ? b : a));
+  const d = S.settings.digits;
+  return ` · 保存先の ${S.shifts.length} 件の番号をずらします (${pad(first.n, d)}→${pad(first.to, d)} 以降)`;
+}
+
 let planSeq = 0;
 async function checkPlan() {
   const seq = ++planSeq;
@@ -864,11 +937,12 @@ async function checkPlan() {
     renderPlan();
     return;
   }
+  if (S.shiftWaiting) return void (S.planOk = false); // 保存先を読み込んだら描画し直して判定する
   let res;
   try {
-    res = await api.check(S.plan.map(toIo), mode);
+    res = await api.check(S.plan.map(toIo), mode, { shift: S.shifts });
     // 「空き番号」の画像は、空いている枝番の名前に置き換える
-    const taken = S.plan.map((p) => p.name);
+    const taken = [...S.plan.map((p) => p.name), ...S.shifts.map((x) => x.dstName)];
     for (let i = 0; i < res.length; i++) {
       const p = S.plan[i];
       if (res[i].status !== 'exists' || policyOf(p.src) !== 'free') continue;
@@ -885,10 +959,13 @@ async function checkPlan() {
     return;
   }
   if (seq !== planSeq) return;
+  res = res.map((r, i) =>
+    S.plan[i].mixed ? { ...r, status: 'mixed', message: '挿入でずれる番号です。先に挿入だけを実行してください' } : r
+  );
   res.forEach((r, i) => {
     S.plan[i].status = r.status;
     S.plan[i].message = r.message;
-    S.plan[i].conflict = ['exists', 'overwrite', 'free'].includes(r.status);
+    S.plan[i].conflict = ['exists', 'overwrite', 'free'].includes(r.status) || S.plan[i].inserted;
   });
   S.planOk = res.every((r) => runnable(r.status) || r.status === 'same') && res.some((r) => runnable(r.status));
   renderPlan();
@@ -901,7 +978,7 @@ async function refreshNextNumber() {
   if (!S.settings.autoNext || !hasN() || !numberDir()) return groupsOn() ? render() : undefined;
   const max = await api.maxNumber(numberDir(), patternWithS());
   const next = max === null ? 1 : max + 1;
-  S.subNext.clear();
+  clearDirCache();
   if (next !== num('start')) setCounters({ start: next });
   render();
 }
@@ -910,7 +987,7 @@ const refreshNextNumberSoon = debounce(refreshNextNumber, 250);
 // 元フォルダと保存先を読み直す (エクスプローラーで保存先のファイルを消した・追加したときなど)
 // 続きの番号・枝番・同名ファイルの判定が保存先の今の中身で計算し直される
 async function reloadAll({ detectNew = false } = {}) {
-  S.subNext.clear();
+  clearDirCache();
   await loadDir({ detectNew });
   await refreshNextNumber();
 }
@@ -926,10 +1003,11 @@ async function execute() {
   }
   const mode = S.settings.mode;
   const plan = S.plan.filter((p) => runnable(p.status));
-  // 自動で振った番号 (指定番号・枝番以外) の最大値 → 次の開始番号
-  const autoNs = S.plan.filter((p) => p.n !== null && !p.pinned && !p.branch && !p.group).map((p) => p.n); // 直下の分だけ
+  const shift = S.shifts;
+  // 自動で新しく使った番号 (まとめて枝番の番号も含む) の最大値 → 次の開始番号
+  const autoNs = S.plan.filter((p) => p.autoN && !p.group).map((p) => p.n); // 直下の分だけ
   const autoMax = autoNs.length ? Math.max(...autoNs) : null;
-  const before = { start: num('start'), branches: [...S.branches], pins: [...S.pins], subPins: [...S.subPins], groupOf: [...S.groupOf] };
+  const before = { start: num('start'), branches: [...S.branches], subGroups: [...S.subGroups], pins: [...S.pins], subPins: [...S.subPins], groupOf: [...S.groupOf], conflict: S.settings.conflict, conflictOv: [...S.conflictOv] };
   // 移動後のカーソル: 処理した画像の後ろにある残りの画像
   const done0 = new Set(plan.map((p) => p.src));
   const lastIdx = Math.max(-1, ...S.view.map((f, i) => (done0.has(f.path) ? i : -1)));
@@ -939,7 +1017,7 @@ async function execute() {
   renderPlan();
   let res;
   try {
-    res = await api.execute(plan.map(toIo), mode);
+    res = await api.execute(plan.map(toIo), mode, { shift });
   } catch (e) {
     res = { ok: false, error: e.message, done: [] };
   }
@@ -951,6 +1029,7 @@ async function execute() {
     return;
   }
   const n = res.done.length;
+  remapPaths(res.shift);
   res.done.forEach((d) => {
     S.ownOutputs.add(d.dst);
     S.overrides.delete(d.src);
@@ -970,20 +1049,23 @@ async function execute() {
   }
 
   S.counterStack.push(before);
+  const insertDone = S.settings.conflict === 'insert';
+  if (insertDone) setConflict(S.settings.conflictBack || 'stop');
   res.done.forEach((d) => {
     S.branches.delete(d.src);
+    S.subGroups.delete(d.src);
     S.pins.delete(d.src);
     S.subPins.delete(d.src);
     S.conflictOv.delete(d.src);
   });
   // 自動で使った最大の番号の次へ (自動採番なら保存先から再計算される)
   if (hasN() && autoMax !== null) setCounters({ start: Math.max(num('start'), autoMax + 1) });
-  S.subNext.clear();
+  clearDirCache();
   await loadDir();
   await refreshNextNumber();
   const where = mode === 'rename' ? '' : groupsOn() ? ` → ${[...new Set(plan.map((p) => groupById(p.group)?.name || '直下'))].join(' / ')}` : ` → ${S.settings.destDir}`;
   const ow = res.done.filter((d) => d.backup).length;
-  status(`${n} 件を${MODE_LABEL[mode]}しました${ow ? ` (上書き ${ow} 件)` : ''}${where}  (Ctrl+Z で元に戻せます)`, 'ok');
+  status(`${n} 件を${MODE_LABEL[mode]}しました${ow ? ` (上書き ${ow} 件)` : ''}${res.shift?.length ? ` (保存先の ${res.shift.length} 件をずらしました)` : ''}${where}${insertDone ? `  「同名ファイル」は「${CONFLICT_LABEL[policyOf()]}」に戻しました` : ''}  (Ctrl+Z で元に戻せます)`, 'ok');
   scrollToFocus();
   if (!document.activeElement?.matches('input')) $('#items').focus();
 }
@@ -1025,13 +1107,199 @@ function neighborAfter(idxs, ok = () => true) {
   return (after || before)?.path ?? null;
 }
 
+// 番号をずらして名前が変わった画像の、チェック・除外・番号の指定などを新しい名前へ引き継ぐ
+// (保存先を元フォルダとして開いているときだけ関係する)
+function remapPaths(done) {
+  if (!done?.length) return;
+  const map = new Map(done.map((d) => [d.src, d.dst]));
+  const to = (p) => map.get(p) || p;
+  for (const d of done) S.ownOutputs.add(d.dst);
+  for (const k of ['selected', 'marked', 'holds', 'branches']) S[k] = new Set([...S[k]].map(to));
+  for (const k of ['pins', 'subPins', 'subGroups', 'overrides', 'conflictOv', 'groupOf']) S[k] = new Map([...S[k]].map(([p, v]) => [to(p), v]));
+  S.manualOrder = S.manualOrder.map(to);
+  S.focus = to(S.focus);
+  S.anchor = to(S.anchor);
+  save({ holds: [...S.holds] });
+}
+
+// ---------- 番号をずらす (保存済みのファイルだけ。画像は追加しない) ----------
+const shift = { list: [], rows: [], from: null, by: 1, ops: null };
+let shiftSeq = 0;
+function openShift() {
+  if (!hasN()) return status('番号をずらすには名前に番号 {n} が必要です', 'error');
+  if (!numberDir()) return status('保存先フォルダを選択してください', 'error');
+  const sel = $('#shiftDir');
+  const dirs = [[numberDir(), basename(numberDir())]];
+  if (groupsOn()) for (const g of groups()) dirs.push([groupDir(g), `${basename(numberDir())} / ${g.name}`]);
+  sel.replaceChildren(
+    ...dirs.map(([dir, label]) => {
+      const o = el('option', '', label);
+      o.value = dir;
+      return o;
+    })
+  );
+  const ag = groupsOn() && groupById(S.settings.activeGroup);
+  sel.value = ag ? groupDir(ag) : numberDir();
+  shift.by = 1;
+  $('#shift').hidden = false;
+  loadShift();
+  $('#shiftFrom').focus();
+}
+const closeShift = () => {
+  $('#shift').hidden = true;
+  $('#items').focus();
+};
+// フォルダの画像を読み込んで並べる (開いたとき・フォルダを変えたとき)
+async function loadShift() {
+  const seq = ++shiftSeq;
+  Object.assign(shift, { list: [], rows: [], from: null, ops: null });
+  $('#shiftList').replaceChildren();
+  $('#btnShiftRun').disabled = true;
+  const { digits, subDigits, subSep } = S.settings;
+  const list = await api.numbered($('#shiftDir').value, patternWithS(), { digits, subDigits, subSep: subSep ?? '_', urls: true });
+  if (seq !== shiftSeq) return;
+  shift.list = list.sort((a, b) => a.n - b.n || a.name.localeCompare(b.name));
+  shift.rows = shift.list.map((x) => {
+    const r = el('button', 'srow');
+    r.title = 'ここから後ろをずらす';
+    const img = el('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = x.url;
+    const nums = el('span', 'snums');
+    nums.append(el('span', 'sold', numberLabel(x.name, x.spans[0][0])), el('span', 'sarrow'), el('span', 'snew'));
+    const text = el('span', 'stext');
+    text.append(nums, el('span', 'sname', x.name));
+    r.append(img, text);
+    r.onclick = () => {
+      shift.from = x.n;
+      $('#shiftFrom').value = x.n;
+      renderShift();
+    };
+    return r;
+  });
+  renderShift();
+}
+// 名前の中の番号 (枝番があれば枝番まで)。長い名前でも番号だけは必ず見えるようにする
+const numberLabel = (name, at) => /^\d+(?:[_\-.]\d+)?/.exec(name.slice(at))[0];
+function renderShift() {
+  const { list, rows, from, by } = shift;
+  const d = S.settings.digits;
+  if (document.activeElement !== $('#shiftFrom')) $('#shiftFrom').value = from ?? '';
+  if (document.activeElement !== $('#shiftBy')) $('#shiftBy').value = by > 0 ? `+${by}` : String(by).replace('-', '−');
+  const { map, error, blocker } = from === null ? { map: new Map() } : rangeShift(list.map((x) => x.n), from, by);
+  shift.ops = map.size ? shiftOps($('#shiftDir').value, list, map) : null;
+  const nodes = [];
+  let split = false;
+  list.forEach((x, i) => {
+    const r = rows[i];
+    const target = from !== null && x.n >= from;
+    if (target && !split) {
+      split = true;
+      nodes.push(el('div', `ssplit${error ? ' bad' : ''}`, 'ここから後ろをずらす'));
+    }
+    r.classList.toggle('target', target);
+    r.classList.toggle('dimmed', from !== null && !target);
+    const moved = map.has(x.n);
+    const name = moved ? renumber(x, map.get(x.n)) : x.name;
+    r.querySelector('.sarrow').textContent = moved ? '→' : '';
+    r.querySelector('.snew').textContent = moved ? numberLabel(name, x.spans[0][0]) : '';
+    r.querySelector('.sname').textContent = name; // 変更後の名前
+    nodes.push(r);
+  });
+  const box = $('#shiftList');
+  const top = box.scrollTop;
+  const had = document.activeElement;
+  box.replaceChildren(...nodes);
+  box.scrollTop = top;
+  if (box.contains(had)) had.focus({ preventScroll: true }); // 並べ直しで外れたフォーカスを戻す
+
+  const note = $('#shiftNote');
+  note.classList.toggle('bad', !!error);
+  if (!list.length) note.textContent = `「${pattern()}」に合う画像がありません`;
+  else if (from === null) note.textContent = 'ずらし始める画像をクリックするか、番号を入れてください';
+  else if (error === 'blocked') note.textContent = `前にある ${pad(blocker, d)} とぶつかるため、${by} にはできません`.replace('-', '−');
+  else if (error === 'negative') note.textContent = '番号が 0 より小さくなります';
+  else if (!map.size) note.textContent = by ? 'その番号以降の画像はありません' : 'ずらす数を − / ＋ で決めてください';
+  else note.textContent = `${pad(Math.min(...map.keys()), d)} 以降の ${shift.ops.length} 件を${by > 0 ? '後ろ' : '前'}へ ${Math.abs(by)} つずらします`;
+  const btn = $('#btnShiftRun');
+  btn.textContent = shift.ops ? `${shift.ops.length} 件をずらす` : 'ずらす';
+  btn.disabled = !shift.ops;
+}
+function stepShift(delta) {
+  shift.by = Math.max(-9999, Math.min(9999, shift.by + delta || delta)); // 0 は飛ばす
+  $('#shiftBy').blur();
+  renderShift();
+}
+async function runShift() {
+  if (!shift.ops || S.busy) return;
+  const todo = shift.ops;
+  shift.ops = null;
+  $('#btnShiftRun').disabled = true;
+  S.busy = true;
+  let res;
+  try {
+    res = await api.shift(todo);
+  } catch (e) {
+    res = { ok: false, error: e.message };
+  }
+  S.busy = false;
+  if (!res.ok) {
+    await loadShift();
+    $('#shiftNote').textContent = `ずらせませんでした: ${res.error}`;
+    $('#shiftNote').classList.add('bad');
+    return;
+  }
+  remapPaths(res.done);
+  closeShift();
+  clearDirCache();
+  await loadDir();
+  await refreshNextNumber();
+  status(`${res.done.length} 件の番号をずらしました (Ctrl+Z で元に戻せます)`, 'ok');
+}
+function bindShift() {
+  $('#btnShift').onclick = openShift;
+  $('#btnShiftCancel').onclick = closeShift;
+  $('#btnShiftRun').onclick = runShift;
+  $('#shift').addEventListener('mousedown', (e) => {
+    if (e.target === $('#shift')) closeShift();
+  });
+  numericInput($('#shiftFrom'), { allowEmpty: true });
+  $('#shiftFrom').addEventListener('input', () => {
+    const v = $('#shiftFrom').value;
+    shift.from = v === '' ? null : Number(v);
+    renderShift();
+    $('#shiftList .ssplit')?.scrollIntoView({ block: 'center' });
+  });
+  // ずらす数: +2 / -1 のように符号付きで入れられる
+  const by = $('#shiftBy');
+  by.addEventListener('focus', () => by.select());
+  by.addEventListener('input', () => {
+    const v = by.value.normalize('NFKC').replace(/[−ー‐–]/g, '-').replace(/[^\d+-]/g, '');
+    shift.by = Math.max(-9999, Math.min(9999, parseInt(v, 10) || 0));
+    renderShift();
+  });
+  by.addEventListener('blur', () => renderShift());
+  by.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    stepShift(e.key === 'ArrowUp' ? 1 : -1);
+    by.focus();
+  });
+  $('#shiftMinus').onclick = () => stepShift(-1);
+  $('#shiftPlus').onclick = () => stepShift(1);
+  $('#shiftDir').onchange = loadShift;
+}
+
 async function undo() {
   const res = await api.undo();
   if (!res.ok) {
     status(res.error, 'error');
     return;
   }
-  if (res.mode !== 'copy') {
+  const reversed = (list = []) => list.map((d) => ({ src: d.dst, dst: d.src }));
+  if (res.kind === 'shift') remapPaths(reversed(res.done));
+  else if (res.mode !== 'copy') {
     res.done.forEach((d) => S.ownOutputs.add(d.src));
     const back = res.done.map((d) => d.src);
     for (const p of back) S.selected.add(p);
@@ -1039,20 +1307,24 @@ async function undo() {
     const map = new Map(res.done.map((d) => [d.dst, d.src]));
     S.manualOrder = S.manualOrder.map((p) => map.get(p) || p);
   }
+  if (res.shift) remapPaths(reversed(res.shift));
   if (res.kind === 'exec') {
     const c = S.counterStack.pop();
     if (c) {
       setCounters({ start: c.start });
       S.branches = new Set(c.branches);
+      S.subGroups = new Map(c.subGroups || []);
       S.pins = new Map(c.pins);
       S.subPins = new Map(c.subPins || []);
+      if (c.conflict === 'insert') setConflict('insert'); // 挿入をやり直せるように
+      for (const [p, v] of c.conflictOv || []) S.conflictOv.set(p, v);
       for (const [p, g] of c.groupOf || []) if (groupById(g)) S.groupOf.set(p, g);
     }
   }
-  S.subNext.clear();
+  clearDirCache();
   await loadDir();
   await refreshNextNumber();
-  status(`${res.count} 件の${res.kind === 'dup' ? '複製' : MODE_LABEL[res.mode]}を元に戻しました${res.restored ? ` (上書き前のファイル ${res.restored} 件を復元)` : ''}`, 'ok');
+  status(`${res.count} 件の${res.kind === 'dup' ? '複製' : res.kind === 'shift' ? '番号ずらし' : MODE_LABEL[res.mode]}を元に戻しました${res.restored ? ` (上書き前のファイル ${res.restored} 件を復元)` : ''}`, 'ok');
 }
 
 async function duplicate() {
@@ -1187,9 +1459,50 @@ function toggleBranch() {
   if (t.length === 1) return toggleBranchOf(t[0].path);
   if (!t.length || !hasN()) return;
   const on = !t.every((f) => S.branches.has(f.path));
-  for (const f of t) on ? S.branches.add(f.path) : S.branches.delete(f.path);
+  for (const f of t) {
+    if (on) S.branches.add(f.path);
+    else {
+      S.branches.delete(f.path);
+      S.subGroups.delete(f.path);
+      S.subPins.delete(f.path);
+    }
+  }
   render();
   status(on ? `${t.length} 件を枝番にしました` : `${t.length} 件の枝番を解除しました`);
+}
+
+// G キー: 対象の画像をまとめて、新しい番号の枝番 (_01 から) にする。もう一度押すと解除
+const sameSubGroup = (t) => {
+  const g = t.length ? S.subGroups.get(t[0].path) : undefined;
+  return g !== undefined && t.every((f) => S.subGroups.get(f.path) === g);
+};
+function toggleSubGroup() {
+  const t = opTargets();
+  if (!t.length) return;
+  if (!hasN()) return status('枝番は名前に番号 {n} があるときに使えます', 'error');
+  const off = sameSubGroup(t);
+  const id = Math.max(0, ...S.subGroups.values()) + 1;
+  if (!off) {
+    // 番号を入れてから G を押したときは、その番号を組の番号にする (先頭の画像に付ける)
+    const pinned = t.find((f) => S.pins.has(f.path));
+    const pin = pinned && S.pins.get(pinned.path);
+    for (const f of t) S.pins.delete(f.path);
+    if (pinned) S.pins.set(t[0].path, pin);
+  }
+  for (const { path } of t) {
+    S.subPins.delete(path);
+    if (off) {
+      S.subGroups.delete(path);
+      S.branches.delete(path);
+    } else {
+      S.subGroups.set(path, id);
+      S.branches.add(path);
+    }
+  }
+  render();
+  if (off) return status(`${t.length} 件の枝番を解除しました`);
+  const names = S.plan.filter((p) => S.subGroups.get(p.src) === id && !p.custom).map((p) => p.name);
+  status(`${t.length} 件を新しい番号の枝番にしました${names.length ? ` (${names[0]}${names.length > 1 ? ` 〜 ${names[names.length - 1]}` : ''})` : ''}`);
 }
 
 // Ctrl+矢印: カーソルの画像 (または選択中の画像) を並べ替える (並び順は「手動」に)
@@ -1277,12 +1590,63 @@ function moveFocus(delta, extend) {
   render();
   scrollToFocus();
 }
+function closeCardEdit(card) {
+  card.classList.remove('editing', 'editname');
+  card.draggable = true;
+}
 function focusRowInput(p, col = 'name') {
-  const input = rowCache.get(p)?.querySelector(col === 'pin' ? '.rpin input' : col === 'sub' ? '.subpin' : '.rnew input');
+  const node = itemNode(p);
+  const input = node?.querySelector(col === 'pin' ? '.rpin input' : col === 'sub' ? '.subpin' : '.rnew input');
   if (!input) return;
+  if (node.classList.contains('card')) {
+    node.classList.add('editing');
+    node.classList.toggle('editname', col === 'name');
+    node.draggable = false; // 欄の中で文字を選べるように
+  }
   input.focus();
   input.select();
-  rowCache.get(p).scrollIntoView({ block: 'nearest' });
+  node.scrollIntoView({ block: 'nearest' });
+}
+
+// 番号・枝番の欄 (数字だけ) にいるまま使えるキー: N 番号へ / Shift+B 枝番へ / B 枝番の切り替え / G 新番号で枝番
+// ime: 日本語入力がオンのまま押された (key では文字が分からないので、キーの位置 code で見る)
+function numFieldKey(e, input, path, col, ime = false) {
+  const k = ime ? e.code.replace(/^Key/, '').toLowerCase() : e.key.toLowerCase();
+  // ? はキーの位置が配列で違う (日本語配列・US 配列とも Shift + Slash)
+  if (k === '?' || k === '？' || (ime && e.shiftKey && e.code === 'Slash')) {
+    e.preventDefault();
+    input.blur();
+    openHelp(true);
+    return true;
+  }
+  if (!['n', 'b', 'g'].includes(k)) return false;
+  e.preventDefault();
+  if (e.repeat) return true;
+  const shift = e.shiftKey;
+  if (ime) {
+    // 押した文字が変換中の文字として欄に入らないよう、いったん欄を抜けてから行う
+    input.blur();
+    setTimeout(() => {
+      focusRowInput(path, col);
+      runNumFieldKey(k, shift, input, path, col);
+    }, 60);
+  } else runNumFieldKey(k, shift, input, path, col);
+  return true;
+}
+function runNumFieldKey(k, shift, input, path, col) {
+  if (k === 'n') focusRowInput(path, 'pin');
+  else if (k === 'b' && shift) focusRowInput(path, 'sub');
+  else {
+    // 範囲選択の外の行で打っているときは、その行だけを対象にする
+    if (S.marked.size && !S.marked.has(path)) S.marked = new Set();
+    S.focus = path;
+    if (k === 'b') toggleBranch();
+    else toggleSubGroup();
+    // 入力中の欄は render で書き換えないので、指定が消えた・移ったときはここで合わせる
+    const pins = col === 'pin' ? S.pins : S.subPins;
+    input.value = pins.has(path) ? pins.get(path) : '';
+    input.select();
+  }
 }
 
 // ---------- ビューア ----------
@@ -1362,6 +1726,9 @@ function renderPaths() {
   $('#btnDestOpen').disabled = !destDir;
   $('#btnSwap').disabled = !S.settings.destDir || !S.settings.srcDir;
   $('#destRow').classList.toggle('disabled', S.settings.mode === 'rename');
+  // 「番号をずらす」は対象のフォルダの欄に出す (名前変更のみのときは元フォルダ)
+  if (S.settings.mode === 'rename') $('#srcPath').parentElement.append($('#btnShift'));
+  else $('#btnGroupNew').before($('#btnShift'));
 }
 // 最近の保存先: フォルダ名 + パスの 2 段で表示するメニュー
 function renderRecentDests() {
@@ -1510,15 +1877,21 @@ function bindEvents() {
   // 一覧表示の名前欄: Enter/↑↓ で行移動、Ctrl+Enter で実行
   // 一覧の入力欄 (新しい名前 / 番号): Enter=確定して一覧へ、↑↓=上下の行の同じ欄、Esc=一覧へ
   box.addEventListener('keydown', (e) => {
-    const input = e.target.closest('.row .rnew input, .row .rpin input, .row .subpin');
-    if (!input || e.isComposing || e.keyCode === 229) return;
-    if (e.ctrlKey || e.metaKey) return; // Ctrl+Enter などは全体のショートカットへ
+    const input = e.target.closest('.rnew input, .rpin input, .subpin');
+    if (!input) return;
     const col = input.closest('.rpin') ? 'pin' : input.classList.contains('subpin') ? 'sub' : 'name';
-    const p = input.closest('.row').dataset.path;
+    const p = itemOf(input).dataset.path;
+    if (e.isComposing || e.keyCode === 229) {
+      if (col !== 'name' && !e.ctrlKey && !e.metaKey && !e.altKey) numFieldKey(e, input, p, col, true);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) return; // Ctrl+Enter などは全体のショートカットへ
     const i = S.view.findIndex((f) => f.path === p);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab') {
       e.preventDefault();
-      const n = S.view[i + (e.key === 'ArrowUp' ? -1 : 1)];
+      // ↑↓ = 上下の画像、Tab / Shift+Tab = 次 / 前の画像の同じ欄へ
+      const step = e.key === 'Tab' ? 1 : gridColumns();
+      const n = S.view[i + (e.key === 'ArrowUp' || e.shiftKey ? -step : step)];
       if (n) {
         S.focus = S.anchor = n.path;
         focusRowInput(n.path, col);
@@ -1528,11 +1901,13 @@ function bindEvents() {
       input.blur();
       box.focus();
       render();
-    } else return;
+    } else if (col === 'name' || e.altKey || !numFieldKey(e, input, p, col)) return;
     e.stopPropagation();
   });
   box.addEventListener('focusout', (e) => {
-    if (e.target.closest('.row input')) setTimeout(render, 0);
+    const card = e.target.closest('.card');
+    if (card && !card.querySelector('.cedit').contains(e.relatedTarget)) closeCardEdit(card);
+    if (e.target.closest('.row input, .card input')) setTimeout(render, 0);
   });
 
   // プレビューから外部アプリ (Excel 等) へドラッグ
@@ -1662,7 +2037,7 @@ function bindEvents() {
   document.querySelectorAll('input[name="subSep"]').forEach((r) => {
     r.onchange = () => {
       save({ subSep: r.value });
-      S.subNext.clear();
+      clearDirCache();
       render();
       refreshNextNumber();
     };
@@ -1673,6 +2048,8 @@ function bindEvents() {
   $('#btnNone').onclick = selectNone;
   document.querySelectorAll('input[name="conflict"]').forEach((r) => {
     r.onchange = () => {
+      // 挿入は 1 回だけ。実行したら直前の設定に戻す
+      if (r.value === 'insert' && S.settings.conflict !== 'insert') save({ conflictBack: S.settings.conflict || 'stop' });
       save({ conflict: r.value });
       render();
     };
@@ -1703,6 +2080,7 @@ function bindEvents() {
   });
   $('#btnExec').onclick = execute;
   $('#btnReview').onclick = () => setViewMode('list');
+  $('#btnSubGroup').onclick = toggleSubGroup;
   $('#btnHold').onclick = toggleHold;
   $('#btnDup').onclick = duplicate;
   $('#btnTrash').onclick = trash;
@@ -1713,7 +2091,10 @@ function bindEvents() {
     $('#viewer').classList.toggle('actual');
   };
   $('#viewer').onclick = closeViewer;
-  $('#btnHelp').onclick = openHelp;
+  $('#btnHelp').onclick = () => openHelp();
+  $('#keyHint').onclick = () => openHelp(true);
+  document.addEventListener('focusin', renderKeyHint);
+  document.addEventListener('focusout', () => setTimeout(renderKeyHint, 0));
   // Mac ではキーの表記を ⌘ ⌥ ⇧ に
   if (IS_MAC)
     document.querySelectorAll('#help kbd').forEach((k) => {
@@ -1859,9 +2240,33 @@ function openGroupTab(id) {
 // アプリの外でも効く切り替えキーの表記 (Mac は ⌘⌥)
 const IS_MAC = /Mac/.test(navigator.platform);
 const HOTKEY = IS_MAC ? '⌘⌥' : 'Ctrl+Alt';
-function openHelp() {
+// keys: ショートカットの一覧まで送って開く (? キー・画面下のヒントから)
+function openHelp(keys = false) {
   $('#help').hidden = false;
   $('#help .sheet').scrollTop = 0;
+  if (keys === true) $('#helpKeys').scrollIntoView({ block: 'start' });
+}
+
+// 画面下のヒント: いまの状態で使えるキー (大事な順。狭いときは後ろから消える)
+const KEY_HINTS = {
+  none: [['?', 'キー一覧'], ['Enter', 'チェック'], ['N', '番号'], ['B', '枝番'], ['G', '新番号で枝番'], ['F2', '名前'], ['H', '除外'], ['Space', '拡大']],
+  marked: [['?', 'キー一覧'], ['G', 'まとめて新番号の枝番'], ['B', '枝番'], ['Enter', 'チェック'], ['H', '除外'], ['Esc', '選択解除']],
+  num: [['Enter', '確定'], ['Tab', '次の画像'], ['N', '番号'], ['Shift+B', '枝番の数値'], ['B', '枝番の切替'], ['G', '新番号で枝番'], ['?', 'キー一覧']],
+  name: [['Enter', '確定'], ['Tab', '次の画像'], ['Esc', '戻る']],
+};
+function renderKeyHint() {
+  const a = document.activeElement;
+  const kind = a?.matches('#items .rpin input, #items .subpin') ? 'num' : a?.matches('#items .rnew input') ? 'name' : S.marked.size ? 'marked' : 'none';
+  const box = $('#keyHint');
+  if (box.dataset.kind === kind) return;
+  box.dataset.kind = kind;
+  box.replaceChildren(
+    ...KEY_HINTS[kind].map(([k, label]) => {
+      const s = el('span');
+      s.append(el('kbd', '', k), label);
+      return s;
+    })
+  );
 }
 
 // 画像の振り分け先のしるし (クリックで選ぶメニュー)
@@ -2070,6 +2475,7 @@ function syncSettingsUI() {
   document.querySelectorAll('input[name="panelPos"]').forEach((r) => (r.checked = r.value === s.panelPos));
 }
 function bindSettings() {
+  bindShift();
   $('#btnSettings').onclick = () => openSettings();
   $('#btnSettingsClose').onclick = () => openSettings(false);
   $('#settings').addEventListener('mousedown', (e) => {
@@ -2238,7 +2644,7 @@ function onKey(e) {
   const lk = k.toLowerCase();
 
   if (!$('#help').hidden) {
-    if (k === 'Escape' || k === 'Enter' || k === 'F1') e.preventDefault(), ($('#help').hidden = true);
+    if (['Escape', 'Enter', 'F1', '?', '？'].includes(k)) e.preventDefault(), ($('#help').hidden = true);
     return;
   }
   if (k === 'F1') return e.preventDefault(), openHelp();
@@ -2248,6 +2654,11 @@ function onKey(e) {
       openSettings(false);
     }
     return; // 設定画面の操作 (Tab・矢印でのラジオ切り替えなど) はそのまま
+  }
+  if (!$('#shift').hidden) {
+    if (k === 'Escape') e.preventDefault(), closeShift();
+    else if (k === 'Enter' && !e.target.matches('button, select')) e.preventDefault(), runShift();
+    return;
   }
   if (ctrl && k === ',') return e.preventDefault(), openSettings();
   if (!$('#recentMenu').hidden && k === 'Escape') return toggleRecent(false);
@@ -2284,19 +2695,17 @@ function onKey(e) {
 
   const t = e.target instanceof Element ? e.target : document.body;
   const inField = t.matches('input:not([type=checkbox]):not([type=radio]):not([type=range]), select, textarea');
-  // F2: カーソルの画像の新しい名前 (一覧表示で編集) / N: 番号
+  // F2: カーソルの画像の新しい名前 / N: 番号
   if (!inField && k === 'F2') {
     e.preventDefault();
     const f = currentFile();
     if (!f) return;
-    if (S.settings.viewMode !== 'list') setViewMode('list');
     return focusRowInput(f.path, 'name');
   }
   if (!inField && !ctrl && lk === 'n') {
     e.preventDefault();
     const f = currentFile();
     if (!f || !hasN()) return;
-    if (S.settings.viewMode !== 'list') setViewMode('list');
     return focusRowInput(f.path, 'pin');
   }
   const inText = t.matches('input:not([type=checkbox]):not([type=radio]):not([type=range]), select, textarea');
@@ -2309,6 +2718,7 @@ function onKey(e) {
     return;
   }
 
+  if (!ctrl && (k === '?' || k === '？')) return e.preventDefault(), openHelp(true);
   if (ctrl && lk === 'z') return e.preventDefault(), undo();
   if (ctrl && lk === 'a') return e.preventDefault(), markAll();
   if (ctrl && lk === 'd') return e.preventDefault(), duplicate();
@@ -2319,10 +2729,10 @@ function onKey(e) {
     e.preventDefault();
     const f = currentFile();
     if (!f || !hasN()) return;
-    if (S.settings.viewMode !== 'list') setViewMode('list');
     return focusRowInput(f.path, 'sub');
   }
   if (!ctrl && lk === 'b') return e.preventDefault(), toggleBranch();
+  if (!ctrl && !e.altKey && lk === 'g') return e.preventDefault(), toggleSubGroup();
   if (!ctrl && lk === 'o') return e.preventDefault(), S.focus && cycleConflict(S.focus);
   if (!ctrl && !e.altKey && /^[0-9]$/.test(k) && groupsOn()) {
     e.preventDefault();
@@ -2402,7 +2812,7 @@ function numericInput(input, { min = 0, max = 99999, allowEmpty = false } = {}) 
   }, true);
   input.addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-    if (input.closest('.row')) return; // 一覧の番号欄では ↑↓ は行移動
+    if (input.closest('.row, .card')) return; // 画像の番号欄では ↑↓ は画像の移動
     e.preventDefault();
     const v = Math.min(max, Math.max(min, (Number(input.value) || 0) + (e.key === 'ArrowUp' ? 1 : -1)));
     input.value = String(v);

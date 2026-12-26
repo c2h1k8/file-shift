@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('api', {
   trash: inv('ops:trash'),
   undo: inv('ops:undo'),
   maxNumber: inv('ops:maxNumber'),
+  numbered: inv('ops:numbered'),
+  shift: inv('ops:shift'),
   listDirs: inv('fs:listDirs'),
   removeEmptyDir: inv('fs:removeEmptyDir'),
   setGroupHotkeys: inv('groups:hotkeys'),

@@ -48,6 +48,9 @@
           <button id="btnDestOpen" class="icon" title="エクスプローラーで開く">
             <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
           </button>
+          <button id="btnShift" class="icon" title="保存済みの番号をずらす: 間を空ける・欠番を詰める">
+            <svg viewBox="0 0 24 24"><path d="M4 6h7M4 12h7M4 18h7" /><path d="M17 5v14M13.5 15.5 17 19l3.5-3.5" /></svg>
+          </button>
           <button id="btnGroupNew" class="icon" title="振り分け先を追加: 保存先の中のサブフォルダへテストごとに分ける">
             <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><path d="M12 10.5v5M9.5 13h5" /></svg>
           </button>
@@ -61,7 +64,7 @@
         <button id="btnSettings" class="icon" title="設定 (Ctrl+,)">
           <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></svg>
         </button>
-        <button id="btnHelp" class="icon" title="ショートカット">
+        <button id="btnHelp" class="icon" title="使い方・ショートカット (F1 / ? キー)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M9.6 9.3a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.1-2.4 3.6" /><path d="M12 17.2v.1" /></svg>
         </button>
       </div>
@@ -174,6 +177,7 @@
               <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
             </button>
             <span class="sep"></span>
+            <button id="btnSubGroup" title="新しい番号の枝番にする: 範囲選択した画像をまとめて次の番号の _01, _02… に (G / もう一度で解除)">新番号で枝番</button>
             <button id="btnHold" title="処理の対象から外す / 戻す (H)">除外</button>
             <button id="btnDup" title="複製 (Ctrl+D)">複製</button>
             <button id="btnTrash" class="danger" title="ごみ箱へ (Delete)">削除</button>
@@ -201,7 +205,7 @@
                 <label>桁<input id="digits" class="num" type="text" inputmode="numeric" autocomplete="off" /></label>
               </div>
               <div class="counter" id="counterS">
-                <span class="tag" title="B キー、または画像の「枝番」ボタンで、直前の画像の番号の枝番 (_01, _02…) にします">枝番</span>
+                <span class="tag" title="B キー、または画像の「枝番」ボタンで、直前の画像の番号の枝番 (_01, _02…) にします。G キーは範囲選択した画像をまとめて新しい番号の _01 からにします">枝番</span>
                 <div class="seg small mini" id="subSepSeg" title="番号と枝番の間の文字">
                   <label><input type="radio" name="subSep" value="_" /><span>_</span></label>
                   <label><input type="radio" name="subSep" value="-" /><span>-</span></label>
@@ -221,6 +225,7 @@
               <label title="実行しない (名前を直す)"><input type="radio" name="conflict" value="stop" /><span>止める</span></label>
               <label title="既存のファイルを置き換え (Ctrl+Z で復元)"><input type="radio" name="conflict" value="overwrite" /><span>上書き</span></label>
               <label title="既存のファイルは残し、空いている枝番 (_01, _02…) で保存"><input type="radio" name="conflict" value="free" /><span>空き番号</span></label>
+              <label title="その番号に割り込み、既存のファイルを後ろへずらす。実行すると前の設定に戻る (Ctrl+Z で取り消し)"><input type="radio" name="conflict" value="insert" /><span>挿入</span></label>
             </div>
           </section>
         </div>
@@ -229,6 +234,7 @@
 
     <footer>
       <span id="status"></span>
+      <button id="keyHint" tabindex="-1" title="クリックまたは ? キーでショートカット一覧"></button>
       <span id="update" hidden></span>
       <span id="counts"></span>
     </footer>
@@ -242,7 +248,7 @@
       <div class="sheet help" role="dialog" aria-labelledby="helpTitle">
         <div class="help-head">
           <h3 id="helpTitle">使い方</h3>
-          <span class="help-hint">F1 でいつでも開けます · Esc で閉じる</span>
+          <span class="help-hint">F1 (または ? キー) でいつでも開けます · Esc で閉じる</span>
         </div>
 
         <ol class="flow">
@@ -275,7 +281,7 @@
           </section>
         </div>
 
-        <h4 class="help-sec">ショートカット</h4>
+        <h4 class="help-sec" id="helpKeys">ショートカット</h4>
         <div class="kgrid">
           <section>
             <h5>見る・動く</h5>
@@ -296,8 +302,8 @@
               <tr><td><kbd>Ctrl+A</kbd> / <kbd>Esc</kbd></td><td>すべて範囲選択 / 解除</td></tr>
               <tr><td><kbd>Enter</kbd></td><td>チェックの切り替え</td></tr>
               <tr><td><kbd>H</kbd></td><td>除外の切り替え</td></tr>
-              <tr><td><kbd>1〜9</kbd> / <kbd>0</kbd></td><td>振り分け先へ (タブの番号) / 直下へ</td></tr>
-              <tr><td><kbd>Ctrl+Alt+1〜9</kbd></td><td>作業するテストを切り替え (ほかのアプリ使用中も)</td></tr>
+              <tr><td><kbd>1〜9</kbd> / <kbd>0</kbd></td><td>選んだ画像の移動先を決める (0 は保存先の直下)</td></tr>
+              <tr><td><kbd>Ctrl+Alt+1〜9</kbd> / <kbd>0</kbd></td><td>新しい画像の移動先の初期値を切り替え (ほかのアプリの使用中も可)</td></tr>
             </table>
           </section>
           <section>
@@ -306,9 +312,11 @@
               <tr><td><kbd>F2</kbd></td><td>新しい名前を編集</td></tr>
               <tr><td><kbd>Shift+F2</kbd></td><td>名前の付け方を編集</td></tr>
               <tr><td><kbd>N</kbd></td><td>番号を指定</td></tr>
-              <tr><td><kbd>B</kbd> / <kbd>Shift+B</kbd></td><td>枝番の切り替え / 枝番の数値を指定</td></tr>
-              <tr><td><kbd>O</kbd></td><td>同名ファイルがあるとき (止める・上書き・空き番号)</td></tr>
-              <tr><td>入力中</td><td><kbd>Enter</kbd> 確定 · <kbd>Esc</kbd> 戻る · <kbd>↑ ↓</kbd> 上下の行</td></tr>
+              <tr><td><kbd>B</kbd> / <kbd>Shift+B</kbd></td><td>直前の番号の枝番にする / 枝番の数値を指定</td></tr>
+              <tr><td><kbd>G</kbd></td><td>範囲選択した画像を、新しい番号の枝番 (_01 から) にする</td></tr>
+              <tr><td><kbd>O</kbd></td><td>同名ファイルがあるとき (止める・上書き・空き番号・挿入)</td></tr>
+              <tr><td>番号・枝番の入力中</td><td><kbd>N</kbd> <kbd>B</kbd> <kbd>Shift+B</kbd> <kbd>G</kbd> もそのまま使えます</td></tr>
+              <tr><td>入力中</td><td><kbd>Enter</kbd> 確定 · <kbd>Esc</kbd> 戻る · <kbd>↑ ↓</kbd> 上下の画像 · <kbd>Tab</kbd> 次の画像</td></tr>
             </table>
           </section>
           <section>
@@ -367,6 +375,28 @@
       </div>
     </div>
 
+    <!-- 保存済みのファイルの番号をずらす -->
+    <div id="shift" class="modal" hidden>
+      <div class="sheet narrow" role="dialog" aria-labelledby="shiftTitle">
+        <h3 id="shiftTitle">保存済みの番号をずらす</h3>
+        <div class="shift-form">
+          <label>フォルダ<select id="shiftDir"></select></label>
+          <label><input id="shiftFrom" class="num" type="text" inputmode="numeric" autocomplete="off" />番以降を</label>
+          <div class="stepper" title="ずらす数 (＋ 後ろへ / − 前へ詰める)">
+            <button id="shiftMinus" aria-label="1 つ前へ">−</button>
+            <input id="shiftBy" class="num" type="text" autocomplete="off" aria-label="ずらす数" />
+            <button id="shiftPlus" aria-label="1 つ後ろへ">＋</button>
+          </div>
+        </div>
+        <div id="shiftList"></div>
+        <div id="shiftNote"></div>
+        <div class="pop-actions">
+          <button id="btnShiftCancel">キャンセル</button>
+          <button id="btnShiftRun" class="primary">ずらす</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 画像の振り分け先を選ぶメニュー -->
     <div id="groupMenu" class="menu" hidden></div>
 
@@ -382,6 +412,7 @@
       </div>
     </div>
 
+    <script src="numbering.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

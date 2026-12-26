@@ -300,6 +300,25 @@ main { flex: 1; display: flex; min-height: 0; }
 .brbtn:hover:not(:disabled) { color: var(--text); border-color: var(--text-3); background: transparent; }
 .brbtn.on { color: var(--accent-ink); background: var(--accent); border: 1px solid var(--accent); font-weight: 700; }
 .brbtn.on:hover:not(:disabled) { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); filter: brightness(1.08); }
+.card .edbtn {
+  position: absolute; right: 7px; bottom: 5px; display: none; padding: 1px 8px; font-size: 11px; border-radius: 20px;
+  background: var(--panel); color: var(--text-3); border: 1px dashed var(--line-2);
+}
+.card .edbtn:hover:not(:disabled) { color: var(--text); border-color: var(--text-3); background: var(--panel); }
+.card:hover .edbtn, .card.focus .edbtn { display: block; }
+/* カードの上での入力: 元の名前の行に重ねるので、開いてもカードの大きさは変わらない */
+.card .cedit { display: none; position: absolute; left: 5px; right: 5px; bottom: 4px; gap: 6px; align-items: center; background: var(--panel); border-radius: 7px; container-type: inline-size; }
+.card.editing .cedit { display: flex; }
+.card.editing .name { visibility: hidden; }
+.card.editing .edbtn, .card.editing .foot .brbtn { display: none !important; }
+.card .cedit > label { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; font-size: 10px; color: var(--text-3); white-space: nowrap; }
+.card .cedit input { width: 100%; min-width: 0; padding: 2px 6px; font-size: 12px; }
+.card .cedit input.pinned { color: var(--out); font-weight: 700; border-color: var(--accent-line); }
+.card .cedit .rnew { display: none; flex: 1; }
+.card .cedit .rnew input { font-family: var(--mono); }
+.card.editname .cedit .rnew { display: block; }
+.card.editname .cedit > label { display: none; }
+@container (max-width: 135px) { .card .cedit > label > span { display: none; } }
 .card .foot .brbtn { display: none; }
 .card:hover .foot .brbtn, .card.focus .foot .brbtn, .card .foot .brbtn.on { display: inline-block; }
 .cfbtn {
@@ -321,6 +340,8 @@ main { flex: 1; display: flex; min-height: 0; }
   position: sticky; top: 0; z-index: 2; height: 34px; background: var(--bg); border-bottom: 1px solid var(--line);
   color: var(--text-3); font-size: 11.5px;
 }
+.lhead > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lhead > :nth-child(4) { text-align: right; padding-right: 7px; } /* 番号の数字とそろえる */
 .row { scroll-margin: 40px 0 96px; position: relative; min-height: 76px; border-bottom: 1px solid var(--line); user-select: none; }
 .row:hover { background: var(--bg-2); }
 .row:not(.selected):not(.held) .rthumb { opacity: 0.45; }
@@ -371,13 +392,24 @@ main { flex: 1; display: flex; min-height: 0; }
 .row .rreset:hover:not(:disabled) { color: var(--text); background: none; }
 .row.drop-before { box-shadow: inset 0 3px 0 var(--sel); }
 .row.drop-after { box-shadow: inset 0 -3px 0 var(--sel); }
-/* 狭いときは列を詰める (枝番の列は名前の列へ寄せず隠す: B キー・Shift+B で操作できる) */
+/* 狭いときは列を詰める (枝番は数値の欄だけ残し、ボタンは隠す: B キーか数値の入力で枝番になる)
+   新しい名前の列は中身の長さ (--new-w: renderer.js で計算) に合わせ、余りは現在の名前に回す */
 @container content (max-width: 860px) {
-  .lhead, .row { grid-template-columns: 40px 88px minmax(110px, 1fr) 64px minmax(170px, 1.3fr) 26px; gap: 10px; padding: 0 12px; }
-  .lhead > :nth-child(5), .row .rbr { display: none; }
+  .lhead, .row { grid-template-columns: 40px 88px minmax(90px, 1fr) 54px 46px minmax(120px, var(--new-w, 220px)); gap: 8px; padding: 0 12px; }
+  .row .rbr .brbtn { display: none; }
+  /* ↺ は個別名の行だけに出るので列を取らず、名前の欄の右端に置く */
+  .lhead > :nth-child(7), .lhead .lhint { display: none; }
+  .row .rnew { grid-column: 6; grid-row: 1; }
+  .row .rreset { grid-column: 6; grid-row: 1; justify-self: end; }
+  .row .rnew:has(+ .rreset:not([hidden])) { padding-right: 26px; }
+  .row .rpin input, .row .subpin { width: 100%; padding: 4px 6px; }
+  .row:not(.branch) .subpin:not(:focus) { border: 1px dashed var(--line-2); } /* 空でも入力できる場所が分かるように */
   .row .rthumb { width: 88px; height: 54px; }
   .row .rmeta .m { display: none; }
-  .row .rmsg { grid-column: 5; }
+}
+@container content (max-width: 640px) {
+  .lhead, .row { grid-template-columns: 30px 60px minmax(60px, 1fr) 50px 42px minmax(120px, var(--new-w, 180px)); gap: 6px; padding: 0 8px; }
+  .row .rthumb { width: 60px; height: 40px; }
 }
 
 /* ---------- 実行バー (一覧の上に浮かぶ) ---------- */
@@ -496,7 +528,15 @@ footer {
   display: flex; gap: 14px; align-items: center; padding: 4px 14px;
   background: var(--panel); border-top: 1px solid var(--line); font-size: 12px; min-height: 28px;
 }
-#status { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+#status { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+/* 今使えるキー。入りきらない分は折り返した行ごと隠す (途中で切れない) */
+#keyHint {
+  flex: 1 1 0; min-width: 0; height: 18px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 12px; overflow: hidden;
+  padding: 0; background: none; border: none; color: var(--text-3); font-size: 11px; font-weight: 400; line-height: 18px;
+}
+#keyHint:hover:not(:disabled) { background: none; color: var(--text-2); }
+#keyHint > span { white-space: nowrap; }
+#keyHint kbd { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); padding: 0 4px; margin-right: 4px; border: 1px solid var(--line-2); border-radius: 4px; }
 #status.ok { color: var(--ok); }
 #status.error { color: var(--err); }
 #counts { color: var(--text-3); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
@@ -688,3 +728,32 @@ footer {
 }
 .menu .mi:hover .mrm { opacity: 1; }
 .menu .mrm:hover { color: var(--err); background: var(--err-soft); }
+
+/* 番号をずらす */
+#shift .sheet { display: flex; flex-direction: column; }
+.shift-form { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin: 10px 0 12px; }
+.shift-form > label { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; }
+.shift-form input.num { width: 60px; padding: 5px 8px; }
+.shift-form select { max-width: 220px; }
+.stepper { display: flex; align-items: center; gap: 4px; }
+.stepper button { width: 30px; padding: 4px 0; font-size: 15px; line-height: 1.2; }
+.stepper input.num { text-align: center; font-weight: 700; }
+#shiftList { height: min(420px, 50vh); overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
+.srow {
+  display: grid; grid-template-columns: 72px 1fr; align-items: center; gap: 14px; width: 100%; padding: 4px 8px;
+  background: transparent; border: 1px solid transparent; border-radius: 8px; text-align: left; white-space: normal; font-weight: 400;
+}
+.srow:hover:not(:disabled) { background: var(--panel-2); border-color: var(--line); }
+.srow img { width: 72px; height: 44px; object-fit: contain; border-radius: 4px; background: var(--panel-2); }
+.srow .stext { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.srow .snums { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 14px; }
+.srow .sname { font-family: var(--mono); font-size: 11px; color: var(--text-3); overflow-wrap: anywhere; }
+.srow.dimmed { opacity: 0.45; }
+.srow .sarrow { color: var(--text-3); }
+.srow .snew { color: var(--out); font-weight: 700; }
+.ssplit { display: flex; align-items: center; gap: 10px; margin: 6px 4px; color: var(--out); font-size: 11.5px; font-weight: 700; }
+.ssplit::before, .ssplit::after { content: ''; flex: 1; height: 1px; background: currentColor; opacity: 0.5; }
+.ssplit.bad { color: var(--err); }
+#shiftNote { min-height: 18px; margin: 10px 0 12px; font-size: 12px; color: var(--text-2); }
+#shiftNote.bad { color: var(--err); }
+.cfbtn[data-pol='insert'] { background: rgba(245, 158, 11, 0.14); color: var(--warn); border-color: var(--warn); }

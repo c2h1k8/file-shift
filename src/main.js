@@ -263,11 +263,18 @@ function pushUndo(entry) {
   if (undoStack.length > UNDO_LIMIT) trashBackups(undoStack.shift());
 }
 
-ipcMain.handle('ops:check', (_e, list, mode, opts = {}) => ops.checkOps(toOps(list), mode, { overwrite: !!opts.overwrite }));
+ipcMain.handle('ops:check', (_e, list, mode, opts = {}) => ops.checkOps(toOps(list), mode, { overwrite: !!opts.overwrite, shift: toOps(opts.shift || []) }));
 
 ipcMain.handle('ops:execute', async (_e, list, mode, opts = {}) => {
-  const r = await ops.executeOps(toOps(list), mode, { overwrite: !!opts.overwrite, backupDir: backupDir() });
-  if (r.done.length) pushUndo({ kind: 'exec', mode, done: r.done, created: r.created });
+  const r = await ops.executeWithShift(toOps(opts.shift || []), toOps(list), mode, { overwrite: !!opts.overwrite, backupDir: backupDir() });
+  if (r.done.length) pushUndo({ kind: 'exec', mode, done: r.done, created: r.created, shift: r.shift });
+  return r;
+});
+
+// 保存済みのファイルの番号だけをずらす
+ipcMain.handle('ops:shift', async (_e, list) => {
+  const r = await ops.executeOps(toOps(list), 'rename');
+  if (r.done.length) pushUndo({ kind: 'shift', mode: 'rename', done: r.done });
   return r;
 });
 
@@ -327,10 +334,27 @@ ipcMain.handle('ops:undo', async () => {
       return { ok: false, error: `上書き前のファイルを戻せませんでした: ${path.basename(d.dst)} (${e.message})` };
     }
   }
-  return { ok: true, kind: entry.kind, mode: entry.mode, count: entry.done.length, restored, done: entry.done };
+  // 挿入でずらした番号を戻す
+  if (entry.shift?.length) {
+    const r = await ops.unshift(entry.shift);
+    if (!r.ok) return { ok: false, error: '挿入でずらした番号を戻せませんでした: ' + r.error };
+  }
+  return { ok: true, kind: entry.kind, mode: entry.mode, count: entry.done.length, restored, done: entry.done, shift: entry.shift };
 });
 
 ipcMain.handle('ops:maxNumber', (_e, dir, pattern) => ops.maxNumber(dir, pattern));
+ipcMain.handle('ops:numbered', async (_e, dir, pattern, opts = {}) => {
+  const list = await ops.numberedFiles(dir, pattern, opts);
+  if (!opts.urls) return list;
+  // サムネイル用
+  return Promise.all(
+    list.map(async (f) => {
+      const p = path.join(dir, f.name);
+      const st = await fs.promises.stat(p).catch(() => ({ mtimeMs: 0 }));
+      return withUrl({ ...f, path: p, mtimeMs: st.mtimeMs });
+    })
+  );
+});
 ipcMain.handle('fs:listDirs', (_e, dir) => ops.listDirs(dir));
 // 空のフォルダを消す (振り分け先の候補で 0 件のもの。中にファイルがあれば消さない)
 ipcMain.handle('fs:removeEmptyDir', (_e, dir) => ops.removeEmptyDir(dir));
