@@ -62,7 +62,10 @@ async function listImages(dir) {
 // ops: [{ src, dst }]  mode: 'rename' | 'move' | 'copy'
 // status: ok | overwrite | same | invalid | dup | exists | missing
 // opts.overwrite (または各 op の overwrite): 既存ファイルがあっても上書きする (status 'overwrite')
+// opts.shift: [{ src, dst }] この処理の前に行う番号ずらし。済んだものとして判定する
 async function checkOps(ops, mode, opts = {}) {
+  const shiftSrc = new Set((opts.shift || []).map((o) => key(o.src)));
+  const shiftDst = new Set((opts.shift || []).map((o) => key(o.dst)));
   const srcKeys = new Set(ops.map((o) => key(o.src)));
   const dstCount = new Map();
   for (const o of ops) dstCount.set(key(o.dst), (dstCount.get(key(o.dst)) || 0) + 1);
@@ -86,7 +89,7 @@ async function checkOps(ops, mode, opts = {}) {
     } else if (dstCount.get(key(o.dst)) > 1) {
       r.status = 'dup';
       r.message = '同じ名前が重複しています';
-    } else if (await exists(o.dst)) {
+    } else if (shiftDst.has(key(o.dst)) || (!shiftSrc.has(key(o.dst)) && (await exists(o.dst)))) {
       // 移動/リネームでは、同じ一括処理で退避されるファイルとの重なりは問題なし
       const vacated = mode !== 'copy' && srcKeys.has(key(o.dst));
       if (!vacated) {
@@ -363,7 +366,43 @@ async function maxNumber(dir, pattern) {
   return max;
 }
 
+// 番号ずらし (shift) をしてから executeOps を行う。失敗したらずらした分も元に戻す
+async function executeWithShift(shift, ops, mode, opts = {}) {
+  if (!shift.length) return executeOps(ops, mode, opts);
+  const s = await executeOps(shift, 'rename');
+  if (!s.ok) return { ...s, error: `番号をずらせませんでした: ${s.error}` };
+  const r = await executeOps(ops, mode, opts);
+  if (r.ok) return { ...r, shift: s.done };
+  const back = await unshift(s.done);
+  return back.ok ? r : { ...r, error: `${r.error} (ずらした番号も戻せませんでした: ${back.error})` };
+}
+const unshift = (done) => executeOps(done.map((d) => ({ src: d.dst, dst: d.src })), 'rename');
+
+// dir 内でパターンに一致する画像の番号と、名前の中での番号の位置を返す
+// digits / subDigits / subSep: 区切り文字なしの枝番 (00201) を番号と見分けるために使う
+async function numberedFiles(dir, pattern, { digits = 3, subDigits = 2, subSep = '_' } = {}) {
+  const base = patternToRegex(pattern);
+  if (!base || pattern.split('{n}').length !== 2) return []; // 番号が 2 か所ある名前は扱わない
+  let src = base.source.replace('(\\d+)', '(?<n>\\d+)');
+  if (subSep === '') {
+    src = src.replace('(?<n>\\d+)', `(?<n>\\d{${digits}})`).replaceAll('(?:[_\\-.]?\\d+)?', `(?:\\d{${subDigits},})?`);
+  } else src = src.replaceAll('(?:[_\\-.]?\\d+)?', '(?:[_\\-.]\\d+)?');
+  const re = new RegExp(src, 'id');
+  const ents = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const out = [];
+  for (const e of ents) {
+    const ext = path.extname(e.name);
+    if (!e.isFile() || !IMAGE_EXTS.includes(ext.toLowerCase())) continue;
+    const m = re.exec(path.basename(e.name, ext));
+    if (m) out.push({ name: e.name, n: parseInt(m.groups.n, 10), spans: [m.indices.groups.n] });
+  }
+  return out;
+}
+
 module.exports = {
+  executeWithShift,
+  unshift,
+  numberedFiles,
   IMAGE_EXTS,
   validateFileName,
   listImages,

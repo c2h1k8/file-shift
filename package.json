@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/fileops.test.js",
+    "test": "node --test test/fileops.test.js test/numbering.test.js",
     "dist": "electron-builder --win --x64 --publish never",
     "dist:zip": "electron-builder --win zip --x64 --publish never"
   },

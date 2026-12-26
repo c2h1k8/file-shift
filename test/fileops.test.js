@@ -245,3 +245,39 @@ test('removeEmptyDir は空のフォルダだけ消す', async () => {
   assert.ok(!fs.existsSync(path.join(d, 'empty')));
   assert.ok(fs.existsSync(path.join(d, 'full', 'evi_001.png')));
 });
+
+test('numberedFiles: 番号と位置を返す (画像以外・一致しない名前は除く)', async () => {
+  const d = tmpdir();
+  for (const n of ['evi_002.png', 'evi_002_01.png', 'evi_003.txt', 'memo.png']) touch(d, n);
+  const r = (await ops.numberedFiles(d, 'evi_{n}{s}')).sort((a, b) => a.name.length - b.name.length);
+  assert.deepEqual(r.map((f) => [f.name, f.n, [...f.spans[0]]]), [['evi_002.png', 2, [4, 7]], ['evi_002_01.png', 2, [4, 7]]]);
+  const d2 = tmpdir();
+  touch(d2, 'evi_00201.png');
+  assert.equal((await ops.numberedFiles(d2, 'evi_{n}{s}', { subSep: '' }))[0].n, 2);
+});
+
+test('executeWithShift: ずらしてから移動 / 失敗したらずらした分も戻す', async () => {
+  const d = tmpdir();
+  const s = tmpdir();
+  touch(d, 'evi_003.png', 'A');
+  touch(d, 'evi_004.png', 'B');
+  touch(s, 'new.png', 'N');
+  const at = (n) => path.join(d, n);
+  const shift = [{ src: at('evi_003.png'), dst: at('evi_004.png') }, { src: at('evi_004.png'), dst: at('evi_005.png') }];
+  const list = [{ src: path.join(s, 'new.png'), dst: at('evi_003.png') }];
+  assert.equal((await ops.checkOps(list, 'move'))[0].status, 'exists');
+  assert.equal((await ops.checkOps(list, 'move', { shift }))[0].status, 'ok');
+  assert.equal((await ops.checkOps([{ ...list[0], dst: at('evi_005.png') }], 'move', { shift }))[0].status, 'exists');
+
+  const bad = await ops.executeWithShift(shift, [{ src: path.join(s, 'none.png'), dst: at('evi_003.png') }], 'move');
+  assert.equal(bad.ok, false);
+  assert.deepEqual(fs.readdirSync(d).sort(), ['evi_003.png', 'evi_004.png']);
+  assert.equal(fs.readFileSync(at('evi_003.png'), 'utf8'), 'A');
+
+  const r = await ops.executeWithShift(shift, list, 'move');
+  assert.equal(r.ok, true);
+  assert.deepEqual(['evi_003.png', 'evi_004.png', 'evi_005.png'].map((n) => fs.readFileSync(at(n), 'utf8')), ['N', 'A', 'B']);
+  await ops.executeOps(r.done.map((x) => ({ src: x.dst, dst: x.src })), 'move');
+  assert.equal((await ops.unshift(r.shift)).ok, true);
+  assert.deepEqual(fs.readdirSync(d).sort(), ['evi_003.png', 'evi_004.png']);
+});
